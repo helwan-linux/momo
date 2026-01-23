@@ -513,10 +513,8 @@ class MomoApp:
 
             # 2. Command Formatting for Disk/NVMe
             if is_nvme:
-                 # NVMe Smart Info command uses full path and {device} placeholder
                 cmd = cmd.format(device=disk_or_nvme)
             else:
-                # Fio uses device name {disk}, Smart Status uses full path and /dev/sda placeholder
                 if test_name == "Disk IOPS (Fio Test)":
                     cmd = cmd.format(disk=disk_or_nvme)
                 elif test_name == "Smart Status":
@@ -557,46 +555,55 @@ class MomoApp:
         offset = 0 
         idx_line = 0 
         
-        self.stdscr.nodelay(True)
+        self.stdscr.nodelay(True) # أهم سطر لجعل الكيبورد لا يعلق
 
-        for line in run_command_stream(cmd, stop_flag):
-            if idx_line >= pad_height:
-                lines.append("--- PAD BUFFER FULL. Output truncated. ---")
-                break
-            
-            lines.append(line)
+        # --- بداية الجزء المدمج الجديد ---
+        command_generator = run_command_stream(cmd, stop_flag)
+        
+        while not stop_flag["stop"]:
             try:
-                pad.addstr(idx_line, 0, line[:max_x - 6]) 
-            except curses.error:
-                pass
+                # محاولة الحصول على السطر التالي من المولد بدون انتظار (Non-blocking check)
+                line = next(command_generator)
+                lines.append(line)
+                if idx_line < pad_height:
+                    try:
+                        pad.addstr(idx_line, 0, line[:max_x - 6])
+                        idx_line += 1
+                    except curses.error:
+                        pass
                 
-            idx_line += 1
-            
-            # Auto-scroll logic (follows the bottom of the content)
-            if idx_line > (max_y - 6) and offset < idx_line - (max_y - 6):
-                 offset = idx_line - (max_y - 6)
+                # تمرير تلقائي للأسفل عند ظهور أسطر جديدة
+                if idx_line > (max_y - 6) and offset < idx_line - (max_y - 6):
+                     offset = idx_line - (max_y - 6)
 
+            except StopIteration:
+                # انتهى الأمر بنجاح
+                break
+
+            # التحقق من الكيبورد في كل دورة
             c = self.stdscr.getch()
-            if c == curses.KEY_UP:
-                offset = max(0, offset-1)
-            elif c == curses.KEY_DOWN:
-                max_offset = idx_line - max(0, max_y - 6) 
-                offset = min(max_offset, offset + 1)
-            elif c in (ord('s'), ord('q'), ord('S'), ord('Q')):
+            if c in (ord('s'), ord('q'), ord('S'), ord('Q')):
                 stop_flag["stop"] = True
                 break
+            elif c == curses.KEY_UP:
+                offset = max(0, offset - 1)
+            elif c == curses.KEY_DOWN:
+                max_offset = max(0, idx_line - (max_y - 6))
+                offset = min(max_offset, offset + 1)
             
-            # Ensure offset doesn't exceed available lines
-            max_scroll_line = idx_line - max(0, max_y - 6)
+            # تحديث العرض
+            max_scroll_line = max(0, idx_line - (max_y - 6))
             offset = max(0, min(offset, max_scroll_line))
-            
             pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
-            time.sleep(0.005)
+            
+            # تأخير بسيط جداً لتقليل استهلاك المعالج (CPU usage throttle)
+            time.sleep(0.01)
+        # --- نهاية الجزء المدمج الجديد ---
 
         self.stdscr.nodelay(False) 
         
-        # Final refresh to show the complete output or termination message
-        max_offset = idx_line - max(0, max_y - 6)
+        # تحديث أخير للعرض بعد التوقف
+        max_offset = max(0, idx_line - (max_y - 6))
         offset = min(max_offset, offset)
         pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
         
@@ -606,7 +613,7 @@ class MomoApp:
             return f"Completed: {test_name}. Log: {logpath}"
         else:
             show_message(self.stdscr, f"Finished: {test_name}\nLog: {logpath}")
-            return 
+            return
 
     def run_all(self):
         """Runs all tests using default/configured settings and durations, non-interactively."""
