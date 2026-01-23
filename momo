@@ -479,141 +479,101 @@ class MomoApp:
             show_message(self.stdscr, "No changes made to stress test durations.")
 
     def run_test(self, index, use_default_settings=False):
-        """Executes a single test, handling TUI output streaming and logging."""
+        """Executes a single test with non-blocking UI and ANSI escape filtering."""
         test_name, cmd, tool = TESTS[index]
         
+        # التحقق من الأداة واختيار القرص (نفس الكود السابق)
         if not check_tool_available(tool):
-            message = f"Error: Required tool '{tool}' is not installed or not in PATH.\nInstall it via your package manager (e.g., 'sudo apt install {tool}')."
-            if use_default_settings:
-                return f"Skipped: {test_name}. Missing tool '{tool}'."
-            else:
-                show_message(self.stdscr, message)
-                return
+            message = f"Error: Tool '{tool}' not found."
+            if use_default_settings: return message
+            else: show_message(self.stdscr, message); return
 
         disk_or_nvme = None
-        
-        # 1. Disk Selection Logic
         if test_name in DISK_TESTS or test_name in NVME_TESTS:
             is_nvme = test_name in NVME_TESTS
             devices = get_nvme_devices() if is_nvme else get_disks()
+            if not devices: return
+            disk_or_nvme = devices[0] if use_default_settings else (select_nvme(self.stdscr) if is_nvme else select_disk(self.stdscr))
+            if disk_or_nvme is None: return
             
-            if not devices:
-                message = f"Skipping {test_name}: No {'NVMe' if is_nvme else 'SATA/HDD'} devices found."
-                if use_default_settings: return message
-                else:
-                    show_message(self.stdscr, message)
-                    return
-            
-            if use_default_settings:
-                disk_or_nvme = devices[0]
+            if is_nvme: cmd = cmd.format(device=disk_or_nvme)
             else:
-                disk_or_nvme = select_nvme(self.stdscr) if is_nvme else select_disk(self.stdscr)
-            
-            if disk_or_nvme is None and not use_default_settings: return # Cancelled
+                if "{disk}" in cmd: cmd = cmd.format(disk=disk_or_nvme)
+                else: cmd = cmd.replace("/dev/sda", f"/dev/{disk_or_nvme}")
 
-            # 2. Command Formatting for Disk/NVMe
-            if is_nvme:
-                cmd = cmd.format(device=disk_or_nvme)
-            else:
-                if test_name == "Disk IOPS (Fio Test)":
-                    cmd = cmd.format(disk=disk_or_nvme)
-                elif test_name == "Smart Status":
-                    cmd = cmd.replace("/dev/sda", f"/dev/{disk_or_nvme}")
-        
-        # 3. Duration Formatting
-        duration = None
         if test_name in STRESS_TESTS:
-            default_duration = STRESS_TESTS[test_name]
-            if use_default_settings:
-                duration = default_duration
-            else:
-                duration = get_duration_input(self.stdscr, test_name, default_duration)
+            default_dur = STRESS_TESTS[test_name]
+            duration = default_dur if use_default_settings else get_duration_input(self.stdscr, test_name, default_dur)
             cmd = cmd.format(duration=duration)
-            
-        # Prepare TUI screen for streaming output
-        self.stdscr.clear()
-        self.stdscr.border(0)
-        max_y, max_x = self.stdscr.getmaxyx()
-        
-        info_line = f"Running Test: {test_name}"
-        if duration:
-            info_line += f" ({duration}s)"
-        if disk_or_nvme and test_name in DISK_TESTS:
-            info_line += f" on /dev/{disk_or_nvme}"
-        if disk_or_nvme and test_name in NVME_TESTS:
-            info_line += f" on {disk_or_nvme}"
 
-        self.stdscr.addstr(1, 2, f"{info_line} (Press 'Q' or 'S' to STOP)", curses.A_BOLD)
-        self.stdscr.addstr(max_y - 2, 2, "Use ↑↓ to scroll. Log will be saved automatically.", curses.A_DIM)
+        # إعداد الشاشة
+        self.stdscr.clear()
+        max_y, max_x = self.stdscr.getmaxyx()
+        self.stdscr.addstr(1, 2, f"Running: {test_name} (Q/S to Stop)", curses.A_BOLD)
         self.stdscr.refresh()
 
-        # Initialize Pad for output streaming
         stop_flag = {"stop": False}
         lines = []
-        pad_height = 5000 
-        pad = curses.newpad(pad_height, max_x - 4) 
-        offset = 0 
-        idx_line = 0 
+        pad_height = 10000 # رفعنا السعة لـ 10 آلاف سطر للاختبارات الطويلة
+        pad = curses.newpad(pad_height, max_x)
+        idx_line, offset = 0, 0
         
-        self.stdscr.nodelay(True) # أهم سطر لجعل الكيبورد لا يعلق
+        self.stdscr.nodelay(True) # وضع عدم الانتظار
 
-        # --- بداية الجزء المدمج الجديد ---
+        # المحرك الجديد (Generator)
         command_generator = run_command_stream(cmd, stop_flag)
-        
+
+        import re
+        # نمط Regex لتنظيف رموز ANSI Escape التي تسبب الانهيار
+        ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+
         while not stop_flag["stop"]:
             try:
-                # محاولة الحصول على السطر التالي من المولد بدون انتظار (Non-blocking check)
                 line = next(command_generator)
-                lines.append(line)
-                if idx_line < pad_height:
+                # 1. تنظيف السطر من الرموز غير القابلة للطباعة ومن رموز ANSI
+                clean_line = ansi_escape.sub('', line)
+                clean_line = "".join(ch for ch in clean_line if ch.isprintable())
+                
+                lines.append(clean_line)
+
+                # 2. إضافة السطر للـ Pad مع حماية من الأخطاء الرسومية
+                if idx_line < pad_height - 1:
                     try:
-                        pad.addstr(idx_line, 0, line[:max_x - 6])
+                        # قص السطر ليكون أقل من عرض الشاشة بـ 2 بكسل للهامش
+                        pad.addstr(idx_line, 0, clean_line[:max_x-4])
                         idx_line += 1
                     except curses.error:
-                        pass
-                
-                # تمرير تلقائي للأسفل عند ظهور أسطر جديدة
-                if idx_line > (max_y - 6) and offset < idx_line - (max_y - 6):
-                     offset = idx_line - (max_y - 6)
+                        pass # تجاهل السطر إذا فشل رسمه بدلاً من الانهيار
+
+                # تمرير تلقائي
+                if idx_line > (max_y - 6):
+                    offset = idx_line - (max_y - 6)
 
             except StopIteration:
-                # انتهى الأمر بنجاح
                 break
 
-            # التحقق من الكيبورد في كل دورة
+            # فحص الكيبورد (استجابة فورية)
             c = self.stdscr.getch()
-            if c in (ord('s'), ord('q'), ord('S'), ord('Q')):
+            if c in (ord('q'), ord('Q'), ord('s'), ord('S')):
                 stop_flag["stop"] = True
                 break
-            elif c == curses.KEY_UP:
-                offset = max(0, offset - 1)
-            elif c == curses.KEY_DOWN:
-                max_offset = max(0, idx_line - (max_y - 6))
-                offset = min(max_offset, offset + 1)
-            
-            # تحديث العرض
-            max_scroll_line = max(0, idx_line - (max_y - 6))
-            offset = max(0, min(offset, max_scroll_line))
-            pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
-            
-            # تأخير بسيط جداً لتقليل استهلاك المعالج (CPU usage throttle)
-            time.sleep(0.01)
-        # --- نهاية الجزء المدمج الجديد ---
+            elif c == curses.KEY_UP: offset = max(0, offset - 1)
+            elif c == curses.KEY_DOWN: offset = min(idx_line - (max_y - 6), offset + 1)
 
-        self.stdscr.nodelay(False) 
-        
-        # تحديث أخير للعرض بعد التوقف
-        max_offset = max(0, idx_line - (max_y - 6))
-        offset = min(max_offset, offset)
-        pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
-        
+            # تحديث الشاشة
+            try:
+                pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
+            except curses.error:
+                pass
+            
+            import time
+            time.sleep(0.005) # سرعة استجابة أعلى مع استهلاك معالج أقل
+
+        self.stdscr.nodelay(False)
         logpath = write_log_stream(test_name, lines)
         
-        if use_default_settings:
-            return f"Completed: {test_name}. Log: {logpath}"
-        else:
-            show_message(self.stdscr, f"Finished: {test_name}\nLog: {logpath}")
-            return
+        if use_default_settings: return f"Done: {test_name}"
+        else: show_message(self.stdscr, f"Finished!\nLog saved to: {logpath}") 
 
     def run_all(self):
         """Runs all tests using default/configured settings and durations, non-interactively."""
