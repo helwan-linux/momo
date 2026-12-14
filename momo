@@ -1,629 +1,1733 @@
 #!/usr/bin/env python3
 """
-Momo - Helwan Linux Diagnostics Tool (TUI Stable Version with Curses and Persistent Config)
+Momo - Helwan Linux Diagnostics Tool (TUI, curses)
 Author: Saeed Badrelden
 
-DEEP DIAGNOSTICS ENHANCEMENTS (Addressing previous shortcomings):
-- Deep Disk Test: Added 'Disk IOPS (Fio Test)' to measure random I/O performance.
-- Deep Network Test: Added 'Network Bandwidth (iperf3)' and 'Network Path Quality (mtr)'.
-- Endurance Test: Increased Memtester runs and added 'RAM Endurance Test (Long)'.
-- Fully utilizes persistent configuration for all stress/endurance durations.
+v1.2.0 - "Smart Diagnostics" edition
+  * Verdict engine: every test ends with OK / WARN / FAIL + a human summary
+    (SMART attributes, NVMe wear, temperatures, packet loss, memory errors, ...).
+  * Health report after "Run All" / "Quick Health Check": TXT + HTML saved in ~/.momo/reports/
+    with an overall verdict and recommendations.
+  * Log browser: view, delete and COMPARE two runs (metrics, BETTER/WORSE, diff).
+  * Automatic comparison with the previous run of the same test.
+  * Settings: ping/mtr targets, iperf3 server list (with fallback), safe-test folder and size.
+  * Safe disk write / random R/W tests on a temporary FILE (never on the raw device).
+  * New tests: System Overview, Battery Health, Kernel Errors, Failed Services, Top Processes.
+  * SMART tests in batch mode run on ALL detected disks, not just the first.
+  * Quick Health Check (~1 min) for everyday use.
 
-MODIFICATION FOR SCROLLING:
-- Added self.scroll_offset to MomoApp to handle menu scrolling.
-- Modified draw_menu and run_menu to support scrolling for long menus.
+Stability / safety (v1.1.1): real process-group stop, read-only fio on raw devices,
+non-blocking UI, no sudo password prompt inside the TUI, scrollable results.
 """
 
 import curses
-import shutil
-import subprocess
-from pathlib import Path
-from datetime import datetime
-import platform
-import sys
-import time
-import os
+import curses.ascii
+import difflib
+import html
 import json
-import curses.ascii # For handling input cleanup
+import locale
+import os
+import platform
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+APP_VERSION = "1.2.0"
 
 # --------------------------- Configuration ---------------------------
-# Note: For Deep Diagnostics (fio, iperf3, mtr), these tools must be installed on the system.
+# Placeholders: {duration} {disk} {device} {ping_host} {mtr_host} {iperf_cmd} {tmpfile} {size}
 TESTS = [
+    ("System Overview",
+     "uname -srm; grep -m1 PRETTY_NAME /etc/os-release; uptime -p; uptime", "uname"),
     ("RAM Usage", "free -h", "free"),
     ("RAM Details", "cat /proc/meminfo", "cat"),
     ("RAM Stress Test (Short)", "stress-ng --vm 2 --vm-bytes 75% --cpu 2 --timeout {duration}s", "stress-ng"),
-    ("RAM Endurance Test (Long)", "stress-ng --vm 4 --vm-bytes 80% --timeout {duration}s --metrics-brief", "stress-ng"), # Long endurance
-    ("Memtester 512M (x5)", "memtester 512M 5", "memtester"), # Increased runs to 5
+    ("RAM Endurance Test (Long)", "stress-ng --vm 4 --vm-bytes 80% --timeout {duration}s --metrics-brief", "stress-ng"),
+    ("Memtester 512M (x5)", "memtester 512M 5", "memtester"),
     ("Memory Speed", "sysbench memory --memory-block-size=1M --memory-total-size=512M run", "sysbench"),
     ("Swap Usage", "swapon --show", "swapon"),
     ("CPU Info", "lscpu", "lscpu"),
     ("CPU Stress Test", "stress-ng --cpu 2 --timeout {duration}s", "stress-ng"),
+    ("Top Processes", "ps -eo pid,user,comm,%cpu,%mem --sort=-%cpu | head -n 11", "ps"),
     ("Smart Status", "smartctl -a /dev/sda", "smartctl"),
-    # New Deep Disk Test: fio for random IOPS/Latency
-    ("Disk IOPS (Fio Test)", "fio --name=rand_rw_test --ioengine=libaio --iodepth=16 --rw=randrw --bs=4k --direct=1 --size=256M --numjobs=1 --runtime=10 --group_reporting --filename=/dev/{disk}", "fio"),
+    # READ-ONLY on the raw device on purpose.
+    ("Disk IOPS (Fio Test)",
+     "fio --name=rand_read_test --readonly --ioengine=libaio --iodepth=16 --rw=randread --bs=4k "
+     "--direct=1 --size=256M --numjobs=1 --runtime=10 --group_reporting --filename=/dev/{disk}", "fio"),
+    ("Disk Speed (hdparm)", "hdparm -Tt /dev/{disk}", "hdparm"),
+    # Safe write tests: they use a temporary FILE (deleted afterwards), never the raw device.
+    ("Disk Write Speed (Safe File)",
+     "fio --name=seq_write --filename={tmpfile} --rw=write --bs=1M --size={size}M --direct=1 "
+     "--ioengine=libaio --iodepth=8 --end_fsync=1 --group_reporting", "fio"),
+    ("Disk Random R/W (Safe File)",
+     "fio --name=rand_rw --filename={tmpfile} --rw=randrw --rwmixread=70 --bs=4k --direct=1 "
+     "--ioengine=libaio --iodepth=16 --size={size}M --runtime=15 --time_based --group_reporting", "fio"),
     ("Disk Usage", "df -h", "df"),
     ("Sensors", "sensors", "sensors"),
-    ("Network Ping (Basic)", "ping -c 5 google.com", "ping"),
-    # New Deep Network Tests
-    ("Network Bandwidth (iperf3)", "iperf3 -c speedtest.do.co -t 10", "iperf3"), # Uses Digital Ocean speed test server (requires internet)
-    ("Network Path Quality (mtr)", "mtr -c 10 google.com", "mtr"), # Measures packet loss and latency across path
+    ("Battery Health",
+     'found=0; for b in /sys/class/power_supply/BAT*; do [ -d "$b" ] || continue; found=1; '
+     'echo "battery: $(basename "$b")"; for f in status capacity cycle_count technology energy_full '
+     'energy_full_design charge_full charge_full_design; do [ -r "$b/$f" ] && echo "$f: $(cat "$b/$f")"; done; done; '
+     '[ "$found" = 0 ] && echo "No battery detected"; exit 0', "cat"),
+    ("Kernel Errors (dmesg)",
+     "(dmesg --level=err,crit,alert,emerg 2>&1 || journalctl -k -p 3 -b --no-pager -n 100 2>&1) | tail -n 100",
+     "dmesg"),
+    ("Failed Services (systemd)", "systemctl --failed --no-legend --no-pager --plain 2>&1", "systemctl"),
+    ("Network Ping (Basic)", "ping -c 5 {ping_host}", "ping"),
+    ("Network Bandwidth (iperf3)", "{iperf_cmd}", "iperf3"),
+    ("Network Path Quality (mtr)", "mtr -c 10 --report {mtr_host}", "mtr"),
 ]
-
-# NVMe test requires sudo and nvme-cli
-TESTS.append(
-    ("NVMe Smart Info", "sudo nvme smart-log {device}", "nvme")
-)
+TESTS.append(("NVMe Smart Info", "sudo nvme smart-log {device}", "nvme"))
 
 LOG_DIR = Path.home() / ".momo" / "logs"
+REPORT_DIR = Path.home() / ".momo" / "reports"
 CONFIG_FILE = Path.home() / ".momo" / "config.json"
-DISK_TESTS = ["Smart Status", "Disk IOPS (Fio Test)"]
-NVME_TESTS = ["NVme Smart Info"]
+DISK_TESTS = ["Smart Status", "Disk IOPS (Fio Test)", "Disk Speed (hdparm)"]
+NVME_TESTS = ["NVMe Smart Info"]
+SMART_TESTS = ["Smart Status", "NVMe Smart Info"]  # run on ALL disks in batch mode
+ROOT_RECOMMENDED = {"Smart Status", "Disk IOPS (Fio Test)", "Disk Speed (hdparm)",
+                    "Memtester 512M (x5)", "Kernel Errors (dmesg)"}
+QUICK_TESTS = ["System Overview", "RAM Usage", "Swap Usage", "CPU Info", "Disk Usage", "Smart Status",
+               "NVMe Smart Info", "Sensors", "Battery Health", "Kernel Errors (dmesg)",
+               "Failed Services (systemd)", "Network Ping (Basic)"]
 STRESS_TESTS = {
-    "RAM Stress Test (Short)": 30, # Default duration in seconds
-    "RAM Endurance Test (Long)": 3600, # Default 1 hour (3600s)
-    "CPU Stress Test": 20  # Default duration in seconds
+    "RAM Stress Test (Short)": 30,
+    "RAM Endurance Test (Long)": 3600,
+    "CPU Stress Test": 20,
 }
+MAX_DURATION = 86400
+
+DEFAULT_SETTINGS = {
+    "ping_host": "google.com",
+    "mtr_host": "google.com",
+    # Tried in order until one works. Public servers can disappear: change them in Settings.
+    "iperf_servers": "iperf.he.net,speedtest.do.co",
+    "test_dir": str(Path.home() / ".momo" / "tmp"),
+    "file_test_size_mb": 512,
+}
+SETTINGS = dict(DEFAULT_SETTINGS)
+
+ANSI_ESCAPE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$')
+
+
+# --------------------------- Validation & config ---------------------------
+
+def valid_host(v):
+    return (True, "") if HOST_RE.match(v or "") else (False, "Use letters, digits, '.', '-', ':' only.")
+
+
+def valid_servers(v):
+    parts = [p.strip() for p in (v or "").split(",") if p.strip()]
+    if not parts:
+        return False, "Enter at least one server."
+    for p in parts:
+        if not HOST_RE.match(p):
+            return False, f"Invalid server name: {p}"
+    return True, ""
+
+
+def valid_dir(v):
+    if not v or not v.startswith("/") or any(c in v for c in "\n\r\0"):
+        return False, "Enter an absolute path (starting with /)."
+    p = Path(v)
+    if p.exists() and not p.is_dir():
+        return False, "That path is not a folder."
+    return True, ""
+
+
+def valid_size(v):
+    if v and v.isdigit() and 64 <= int(v) <= 8192:
+        return True, ""
+    return False, "Enter a number between 64 and 8192."
+
+
+SETTINGS_META = [
+    ("ping_host", "Ping target (host or IP)", valid_host),
+    ("mtr_host", "mtr target (host or IP)", valid_host),
+    ("iperf_servers", "iperf3 servers (comma-separated, tried in order)", valid_servers),
+    ("test_dir", "Folder for safe disk-file tests", valid_dir),
+    ("file_test_size_mb", "Safe disk test file size in MB (64-8192)", valid_size),
+]
+
 
 def load_config():
-    """Loads stress test durations from config file, or uses defaults."""
-    global STRESS_TESTS
-    if CONFIG_FILE.exists():
-        try:
-            with CONFIG_FILE.open("r") as f:
-                loaded_config = json.load(f)
-                for key in STRESS_TESTS:
-                    if key in loaded_config and isinstance(loaded_config[key], int):
-                        STRESS_TESTS[key] = loaded_config[key]
-        except Exception:
-            pass
-
-def save_config():
-    """Saves current stress test durations to config file."""
+    """Loads durations + settings. Invalid values fall back to defaults."""
+    if not CONFIG_FILE.exists():
+        return
     try:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with CONFIG_FILE.open("w") as f:
-            json.dump(STRESS_TESTS, f, indent=4)
+        with CONFIG_FILE.open("r") as f:
+            loaded = json.load(f)
+        for key in STRESS_TESTS:
+            v = loaded.get(key)
+            if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_DURATION:
+                STRESS_TESTS[key] = v
+        st = loaded.get("settings", {})
+        if isinstance(st, dict):
+            for key, _label, validator in SETTINGS_META:
+                if key in st and validator(str(st[key]))[0]:
+                    SETTINGS[key] = int(st[key]) if key == "file_test_size_mb" else str(st[key])
     except Exception:
         pass
 
-# Load configuration immediately on script startup
+
+def save_config():
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with CONFIG_FILE.open("w") as f:
+            json.dump({**STRESS_TESTS, "settings": SETTINGS}, f, indent=4)
+    except Exception:
+        pass
+
+
 load_config()
 
 
 # --------------------------- Helper Functions --------------------------
 
 def check_tool_available(tool):
-    """Checks if a command-line tool is installed."""
     if tool in ["cat", "free", "swapon", "df", "ping"]:
         return True
     return shutil.which(tool) is not None
 
-def get_disks():
-    """Fetches list of available non-NVMe disk devices (e.g., sda, sdb)."""
+
+def get_block_devices(kind):
+    """Whole disks as dicts. kind: 'sata' (non-NVMe) or 'nvme'."""
     if platform.system() != 'Linux':
         return []
     try:
-        result = subprocess.run("lsblk -ndo NAME,TYPE", shell=True, capture_output=True, text=True)
-        if result.returncode == 0:
-            disks = []
-            for line in result.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].strip() == 'disk' and not parts[0].startswith('loop') and not parts[0].startswith('nvme'):
-                    disks.append(parts[0].strip())
-            return disks
-    except Exception:
+        result = subprocess.run(["lsblk", "-ndo", "NAME,TYPE,SIZE,MODEL"],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
         return []
-    return []
+    if result.returncode != 0:
+        return []
+    devices = []
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 2 or parts[1] != 'disk':
+            continue
+        name = parts[0]
+        if name.startswith(('loop', 'zram', 'ram', 'sr', 'fd')):
+            continue
+        if (kind == 'nvme') != name.startswith('nvme'):
+            continue
+        devices.append({"name": name, "path": f"/dev/{name}",
+                        "size": parts[2] if len(parts) > 2 else "",
+                        "model": parts[3].strip() if len(parts) > 3 else ""})
+    return devices
+
+
+def get_disks():
+    return [d["name"] for d in get_block_devices("sata")]
+
 
 def get_nvme_devices():
-    """Fetches list of available NVMe devices (e.g., /dev/nvme0n1)."""
-    if platform.system() != 'Linux':
-        return []
+    return [d["path"] for d in get_block_devices("nvme")]
+
+
+def safe_addstr(win, y, x, text, attr=0):
     try:
-        result = subprocess.run("ls /dev/nvme*n* 2>/dev/null", shell=True, capture_output=True, text=True)
-        if result.returncode == 0:
-            devices = [d.strip() for d in result.stdout.splitlines() if os.path.exists(d.strip())]
-            return devices
-    except Exception:
-        return []
-    return []
-
-def select_disk(stdscr):
-    """Interactive TUI for selecting a SATA/HDD disk to test."""
-    disks = get_disks()
-    if not disks:
-        show_message(stdscr, "No SATA/HDD disks found for testing.")
-        return None
-
-    stdscr.clear()
-    stdscr.addstr(1, 2, "Select Disk to Test (SATA/HDD):", curses.A_BOLD)
-    for i, disk in enumerate(disks):
-        stdscr.addstr(3 + i, 2, f"{i+1}. /dev/{disk}")
-    stdscr.addstr(len(disks) + 4, 2, "Enter number or 'c' to Cancel:")
-    stdscr.refresh()
-    
-    while True:
-        try:
-            choice = stdscr.getch()
-            if choice in (ord('c'), ord('C')):
-                return None
-            
-            if 48 <= choice <= 57: # ASCII for 0-9
-                choice = int(chr(choice)) - 1
-                if 0 <= choice < len(disks):
-                    return disks[choice]
-            
-        except Exception:
-            continue
-
-def select_nvme(stdscr):
-    """Interactive TUI for selecting an NVMe device to test."""
-    devices = get_nvme_devices()
-    if not devices:
-        show_message(stdscr, "No NVMe devices found.")
-        return None
-        
-    stdscr.clear()
-    stdscr.addstr(1, 2, "Select NVMe Device to Test:", curses.A_BOLD)
-    for i, dev in enumerate(devices):
-        stdscr.addstr(3 + i, 2, f"{i+1}. {dev}")
-    stdscr.addstr(len(devices) + 4, 2, "Enter number or 'c' to Cancel:")
-    stdscr.refresh()
-    
-    while True:
-        try:
-            choice = stdscr.getch()
-            if choice in (ord('c'), ord('C')):
-                return None
-            
-            if 48 <= choice <= 57: # ASCII for 0-9
-                choice = int(chr(choice)) - 1
-                if 0 <= choice < len(devices):
-                    return devices[choice]
-            
-        except Exception:
-            continue
-
-def get_duration_input(stdscr, test_name, default_duration):
-    """TUI prompt to get user input for stress test duration."""
-    stdscr.clear()
-    stdscr.addstr(2, 2, f"{test_name} is about to run a stress test.", curses.A_BOLD)
-    stdscr.addstr(3, 2, f"Current duration is {default_duration} seconds.")
-    stdscr.addstr(5, 2, "Enter new duration in seconds (or press Enter for current): ")
-    
-    curses.echo()
-    duration_str = ""
-    input_y, input_x = 5, 66
-    
-    def update_input_display():
-        stdscr.move(input_y, input_x)
-        stdscr.clrtoeol()
-        stdscr.addstr(input_y, input_x, duration_str)
-        stdscr.refresh()
-
-    update_input_display()
-
-    try:
-        while True:
-            c = stdscr.getch()
-            if c in (curses.KEY_ENTER, 10, 13):
-                break
-            elif c in (curses.KEY_BACKSPACE, 127, curses.KEY_DC):
-                duration_str = duration_str[:-1]
-                update_input_display()
-            elif 48 <= c <= 57 and len(duration_str) < 5:
-                duration_str += chr(c)
-                update_input_display()
-            elif c == curses.ascii.ctrl('c'):
-                raise KeyboardInterrupt
-    except Exception:
+        h, w = win.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w - 1:
+            return
+        win.addstr(y, x, text[:max(0, w - x - 1)], attr)
+    except curses.error:
         pass
-    
-    curses.noecho()
-    
-    if not duration_str.strip():
-        return default_duration
-    
-    try:
-        duration = int(duration_str.strip())
-        return max(1, duration)
-    except ValueError:
-        return default_duration
 
 
-def run_command_stream(cmd, stop_flag=None):
-    """Runs a command and streams output line by line."""
+def clean_output_line(line):
+    line = ANSI_ESCAPE.sub('', line).replace('\t', '    ')
+    return "".join(ch for ch in line if ch.isprintable())
+
+
+def build_command(cmd):
+    """Makes sudo non-interactive (a password prompt would freeze the TUI)."""
+    if "sudo " in cmd:
+        if os.geteuid() == 0:
+            cmd = cmd.replace("sudo ", "", 1)
+        else:
+            cmd = cmd.replace("sudo ", "sudo -n ", 1)
+    return cmd
+
+
+def fill(cmd, **kw):
+    for k, v in kw.items():
+        cmd = cmd.replace("{" + k + "}", str(v))
+    return cmd
+
+
+def build_iperf_cmd():
+    servers = [s.strip() for s in SETTINGS["iperf_servers"].split(",") if s.strip()]
+    return " || ".join(f"timeout 30 iperf3 -c {s} -t 10" for s in servers)
+
+
+class CommandRunner:
+    """Runs a shell command in its own process group; output is read by a thread."""
+
+    def __init__(self, cmd):
+        self.queue = queue.Queue()
+        self.proc = subprocess.Popen(
+            cmd, shell=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            start_new_session=True)
+        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread.start()
+
+    def _reader(self):
+        try:
+            for line in self.proc.stdout:
+                self.queue.put(line.rstrip("\r\n"))
+        except Exception as e:
+            self.queue.put(f"ERROR: reading output failed: {e}")
+        finally:
+            self.queue.put(None)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(self.proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+    def returncode(self):
+        return self.proc.poll()
+
+
+# --------------------------- Verdict engine ---------------------------
+STATUS_ORDER = {"FAIL": 3, "WARN": 2, "OK": 1, "INFO": 0, "SKIP": 0}
+UNIT_MIB = {"": 1 / (1024 * 1024), "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024, "P": 1024 ** 3}
+
+
+def _num(s):
+    return float(str(s).replace(",", "."))
+
+
+def _size_mib(s):
+    """Parses 'free -h' style sizes (15Gi, 512Mi, 0B) into MiB."""
+    m = re.match(r'^\s*([\d.,]+)\s*([KMGTP]?)i?B?\s*$', s)
+    return _num(m.group(1)) * UNIT_MIB[m.group(2)] if m else None
+
+
+def _need_root(text):
+    return bool(re.search(r"permission denied|operation not permitted|must be root|a password is required|"
+                          r"not permitted|are you root|requires root|open device.*failed", text, re.I))
+
+
+def ev_default(text, lines, rc):
+    return ("OK", "Completed", {}) if rc == 0 else ("FAIL", f"Command failed (exit {rc})", {})
+
+
+def ev_info(text, lines, rc):
+    if rc not in (0, None):
+        return "FAIL", f"Command failed (exit {rc})", {}
+    first = next((l.strip() for l in lines if l.strip()), "")
+    return "INFO", first[:80], {}
+
+
+def ev_stress(text, lines, rc):
+    if rc == 0 or "successful run completed" in text:
+        return "OK", "Completed without errors", {}
+    return "FAIL", f"stress-ng reported a failure (exit {rc}) - possible hardware instability/overheating", {}
+
+
+def ev_memtester(text, lines, rc):
+    if "FAILURE" in text:
+        n = text.count("FAILURE")
+        return "FAIL", f"Memory errors detected ({n} failure line(s))!", {"memory_errors": n}
+    if rc == 0:
+        return "OK", "All loops passed, no memory errors", {"memory_errors": 0}
+    if re.search(r"mlock|lock|Operation not permitted|Cannot allocate", text, re.I):
+        return "WARN", "Could not lock memory - run Momo as root", {}
+    return "FAIL", f"memtester exited with code {rc}", {}
+
+
+def ev_sysbench(text, lines, rc):
+    m = re.search(r'\(([\d.]+)\s*MiB/sec\)', text)
+    if not m:
+        return ev_default(text, lines, rc)
+    v = float(m.group(1))
+    st = "WARN" if v < 1000 else "OK"
+    note = " (unusually slow - check dual-channel/XMP)" if st == "WARN" else ""
+    return st, f"{v:.0f} MiB/s{note}", {"mem_speed_mibs": v}
+
+
+def ev_free(text, lines, rc):
+    mem = swap = None
+    for l in lines:
+        p = l.split()
+        if p and p[0].startswith("Mem:") and len(p) >= 7:
+            mem = (_size_mib(p[1]), _size_mib(p[6]))
+        elif p and p[0].startswith("Swap:") and len(p) >= 3:
+            swap = (_size_mib(p[1]), _size_mib(p[2]))
+    if not mem or not mem[0]:
+        return ev_default(text, lines, rc)
+    avail_pct = mem[1] / mem[0] * 100
+    metrics = {"avail_mem_pct": round(avail_pct, 1)}
+    summary = f"{avail_pct:.0f}% memory available"
+    status = "OK"
+    if avail_pct < 10:
+        status, summary = "WARN", summary + " (very low)"
+    if swap and swap[0]:
+        sp = swap[1] / swap[0] * 100
+        metrics["swap_used_pct"] = round(sp, 1)
+        summary += f", swap {sp:.0f}% used"
+        if sp > 80:
+            status = "WARN"
+    return status, summary, metrics
+
+
+def ev_meminfo(text, lines, rc):
+    m = re.search(r'MemTotal:\s+(\d+)', text)
+    return ("INFO", f"MemTotal {int(m.group(1)) / 1048576:.1f} GiB", {}) if m else ev_default(text, lines, rc)
+
+
+def ev_swap(text, lines, rc):
+    body = [l for l in lines if l.strip()]
+    if len(body) <= 1:
+        return "INFO", "No swap configured", {}
+    return "INFO", f"{len(body) - 1} swap device(s)", {}
+
+
+def ev_lscpu(text, lines, rc):
+    model = re.search(r'Model name:\s*(.+)', text)
+    cpus = re.search(r'^CPU\(s\):\s*(\d+)', text, re.M)
+    if not model:
+        return ev_default(text, lines, rc)
+    return "INFO", f"{model.group(1).strip()} ({cpus.group(1) if cpus else '?'} threads)", {}
+
+
+def ev_smart(text, lines, rc):
+    if _need_root(text) or ("Smartctl open device" in text):
+        return "WARN", "Cannot read SMART - run Momo as root (sudo momo)", {}
+    if re.search(r"Unable to detect device type|SMART support is:\s*Unavailable|Unknown USB bridge", text, re.I):
+        return "INFO", "SMART not available on this device (virtual disk/USB bridge?)", {}
+    status, notes, metrics = "OK", [], {}
+    health = re.search(r"overall-health self-assessment test result:\s*(\w+)", text) \
+        or re.search(r"SMART Health Status:\s*(\w+)", text)
+    if health:
+        if health.group(1).upper() not in ("PASSED", "OK"):
+            status = "FAIL"
+            notes.append(f"SMART health: {health.group(1)}")
+    elif "SMART" not in text:
+        return ev_default(text, lines, rc)
+
+    attr_re = re.compile(r'^\s*(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+(\S+)\s+(\d+)')
+    vals = {}
+    for l in lines:
+        m = attr_re.match(l)
+        if m:
+            vals[m.group(2)] = int(m.group(4))
+            if m.group(3) == "FAILING_NOW":
+                status = "FAIL"
+                notes.append(f"{m.group(2)} FAILING NOW")
+
+    def bump(new):
+        nonlocal status
+        if STATUS_ORDER[new] > STATUS_ORDER[status]:
+            status = new
+
+    realloc = vals.get("Reallocated_Sector_Ct")
+    pending = vals.get("Current_Pending_Sector")
+    uncorr = vals.get("Offline_Uncorrectable")
+    if realloc is not None:
+        metrics["reallocated"] = realloc
+        if realloc > 0:
+            bump("FAIL" if realloc >= 100 else "WARN")
+            notes.append(f"{realloc} reallocated sectors")
+    if pending is not None:
+        metrics["pending"] = pending
+        if pending > 0:
+            bump("FAIL" if pending >= 10 else "WARN")
+            notes.append(f"{pending} pending sectors")
+    if uncorr is not None:
+        metrics["uncorrectable"] = uncorr
+        if uncorr > 0:
+            bump("WARN")
+            notes.append(f"{uncorr} offline-uncorrectable")
+    crc = vals.get("UDMA_CRC_Error_Count")
+    if crc:
+        bump("WARN")
+        notes.append(f"{crc} CRC errors (check SATA cable)")
+    temp = vals.get("Temperature_Celsius", vals.get("Airflow_Temperature_Cel"))
+    if temp is not None:
+        metrics["temp_c"] = temp
+        if temp >= 65:
+            bump("FAIL")
+            notes.append(f"disk temperature {temp}°C")
+        elif temp >= 55:
+            bump("WARN")
+            notes.append(f"disk temperature {temp}°C")
+    if "power_on_hours" not in metrics and "Power_On_Hours" in vals:
+        metrics["power_on_hours"] = vals["Power_On_Hours"]
+    em = re.search(r"ATA Error Count:\s*(\d+)", text)
+    if em and int(em.group(1)) > 0:
+        bump("WARN")
+        notes.append(f"{em.group(1)} errors in SMART error log")
+    if not notes:
+        notes = ["Healthy, no bad sectors" if health else "No problems found"]
+    return status, "; ".join(notes), metrics
+
+
+def ev_nvme(text, lines, rc):
+    if _need_root(text) or "sudo:" in text:
+        return "WARN", "Cannot read NVMe SMART - run Momo as root (sudo momo)", {}
+    kv = {}
+    for l in lines:
+        m = re.match(r'^\s*(\w+)\s*:\s*(.+?)\s*$', l)
+        if m:
+            kv[m.group(1).lower()] = m.group(2)
+    if not kv:
+        return ev_default(text, lines, rc)
+
+    def first_int(k):
+        m = re.search(r'-?\d+', kv.get(k, ""))
+        return int(m.group(0)) if m else None
+
+    status, notes, metrics = "OK", [], {}
+
+    def bump(new):
+        nonlocal status
+        if STATUS_ORDER[new] > STATUS_ORDER[status]:
+            status = new
+
+    cw = first_int("critical_warning")
+    if cw:
+        bump("FAIL")
+        notes.append(f"critical warning flag = {cw}")
+    me = first_int("media_errors")
+    if me is not None:
+        metrics["media_errors"] = me
+        if me > 0:
+            bump("FAIL")
+            notes.append(f"{me} media errors")
+    used = first_int("percentage_used")
+    if used is not None:
+        metrics["percentage_used"] = used
+        if used >= 90:
+            bump("FAIL")
+            notes.append(f"{used}% of life used")
+        elif used >= 80:
+            bump("WARN")
+            notes.append(f"{used}% of life used")
+    spare, thr = first_int("available_spare"), first_int("available_spare_threshold")
+    if spare is not None:
+        metrics["spare_pct"] = spare
+        if thr is not None and spare < thr:
+            bump("FAIL")
+            notes.append(f"spare {spare}% below threshold {thr}%")
+    temp = first_int("temperature")
+    if temp is not None:
+        metrics["temp_c"] = temp
+        if temp >= 80:
+            bump("FAIL")
+            notes.append(f"temperature {temp}°C")
+        elif temp >= 70:
+            bump("WARN")
+            notes.append(f"temperature {temp}°C")
+    if not notes:
+        notes = [f"Healthy, {used}% life used" if used is not None else "Healthy"]
+    return status, "; ".join(notes), metrics
+
+
+_BW_UNITS = {"B": 1 / 1048576, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024, "kB": 1000 / 1048576,
+             "MB": 1e6 / 1048576, "GB": 1e9 / 1048576}
+
+
+def ev_fio(text, lines, rc):
+    iops_total, bw_total, found = 0.0, 0.0, False
+    for m in re.finditer(r'(?:read|write)\s*:\s*IOPS=([\d.]+)([kM]?),\s*BW=([\d.]+)(\w+)/s', text):
+        found = True
+        mult = {"": 1, "k": 1e3, "M": 1e6}[m.group(2)]
+        iops_total += float(m.group(1)) * mult
+        bw_total += float(m.group(3)) * _BW_UNITS.get(m.group(4), 1)
+    err = re.search(r'err=\s*([1-9]\d*)', text)
+    if not found or rc not in (0, None):
+        hint = ""
+        if "Invalid argument" in text:
+            hint = " (filesystem may not support direct I/O, e.g. tmpfs - change the folder in Settings)"
+        elif _need_root(text):
+            hint = " (run Momo as root)"
+        last = next((l.strip() for l in reversed(lines) if "error" in l.lower() or "fio:" in l.lower()), "")
+        return "FAIL", (f"fio failed{hint} {last[:60]}").strip(), {}
+    metrics = {"iops": round(iops_total, 1), "bw_mibs": round(bw_total, 1)}
+    lat = re.search(r'\blat \((nsec|usec|msec)\):.*?avg=\s*([\d.]+)', text)
+    lat_txt = ""
+    if lat:
+        us = float(lat.group(2)) * {"nsec": 0.001, "usec": 1, "msec": 1000}[lat.group(1)]
+        metrics["lat_avg_us"] = round(us, 1)
+        lat_txt = f", avg latency {us:.0f} µs"
+    status = "OK"
+    note = ""
+    if err:
+        status, note = "FAIL", f" - I/O errors reported (err={err.group(1)})"
+    elif iops_total < 50:
+        status, note = "WARN", " - very low performance"
+    return status, f"{iops_total:.0f} IOPS, {bw_total:.0f} MiB/s{lat_txt}{note}", metrics
+
+
+def ev_hdparm(text, lines, rc):
+    buf = re.search(r'buffered disk reads:.*=\s*([\d.]+)\s*MB/sec', text)
+    cached = re.search(r'cached reads:.*=\s*([\d.]+)\s*MB/sec', text)
+    if not buf:
+        if _need_root(text):
+            return "WARN", "hdparm needs root - run Momo as root", {}
+        return ev_default(text, lines, rc)
+    b = float(buf.group(1))
+    metrics = {"buffered_mbs": b}
+    summary = f"buffered read {b:.0f} MB/s"
+    if cached:
+        metrics["cached_mbs"] = float(cached.group(1))
+        summary += f", cached {float(cached.group(1)):.0f} MB/s"
+    if b < 30:
+        return "WARN", summary + " (slow disk)", metrics
+    return "OK", summary, metrics
+
+
+_SKIP_FS = ("tmpfs", "devtmpfs", "efivarfs", "overlay", "squashfs", "shm", "none", "udev", "ramfs")
+
+
+def ev_df(text, lines, rc):
+    worst, worst_mp, count = -1, "", 0
+    for l in lines[1:]:
+        p = l.split()
+        if len(p) < 6 or p[0].startswith(_SKIP_FS) or p[0].startswith("/dev/loop"):
+            continue
+        m = re.match(r'(\d+)%', p[4])
+        if not m:
+            continue
+        count += 1
+        if int(m.group(1)) > worst:
+            worst, worst_mp = int(m.group(1)), p[5]
+    if worst < 0:
+        return ev_default(text, lines, rc)
+    metrics = {"max_used_pct": worst}
+    st = "FAIL" if worst >= 95 else "WARN" if worst >= 90 else "OK"
+    return st, f"Fullest filesystem: {worst_mp} at {worst}%", metrics
+
+
+def ev_sensors(text, lines, rc):
+    temps = []
+    for l in lines:
+        m = re.match(r'^([^:\n]+):\s+([+-]?\d+(?:\.\d+)?)\s*°C', l)
+        if m:
+            temps.append((float(m.group(2)), m.group(1).strip()))
+    if not temps:
+        return "INFO", "No temperature sensors detected (try: sudo sensors-detect)", {}
+    t, label = max(temps)
+    metrics = {"max_temp_c": t}
+    st = "FAIL" if t >= 90 else "WARN" if t >= 80 else "OK"
+    return st, f"Hottest sensor: {label} at {t:.0f}°C", metrics
+
+
+def ev_battery(text, lines, rc):
+    if "No battery" in text:
+        return "INFO", "No battery detected (desktop?)", {}
+    kv = {}
+    for l in lines:
+        m = re.match(r'^(\w+):\s*(.+)$', l)
+        if m:
+            kv[m.group(1)] = m.group(2).strip()
+
+    def num(k):
+        try:
+            return float(kv[k])
+        except (KeyError, ValueError):
+            return None
+    full, design = num("energy_full"), num("energy_full_design")
+    if not full or not design:
+        full, design = num("charge_full"), num("charge_full_design")
+    cap, cycles = num("capacity"), num("cycle_count")
+    if not full or not design:
+        return "INFO", f"Charge {cap:.0f}%" if cap is not None else "Battery found, no wear data", {}
+    health = full / design * 100
+    metrics = {"health_pct": round(health, 1)}
+    summary = f"{health:.0f}% of design capacity"
+    if cap is not None:
+        summary += f", charge {cap:.0f}%"
+    if cycles:
+        summary += f", {cycles:.0f} cycles"
+        metrics["cycles"] = cycles
+    st = "FAIL" if health < 50 else "WARN" if health < 70 else "OK"
+    return st, summary, metrics
+
+
+_HW_ERR = re.compile(r"I/O error|Buffer I/O|\bata\d+.*(error|failed|exception)|nvme.*(timeout|error|reset)|"
+                     r"machine check|\bMCE\b|Hardware Error|EXT4-fs error|XFS.*error|BTRFS.*error|"
+                     r"Out of memory|oom-kill|thermal.*(critical|throttl)", re.I)
+
+
+def ev_kernel(text, lines, rc):
+    if re.search(r"not permitted|permission denied|read kernel buffer failed|not seeing messages", text, re.I):
+        return "WARN", "Cannot read kernel log - run Momo as root", {}
+    body = [l for l in lines if l.strip() and not l.startswith("-- ")]
+    if not body:
+        return "OK", "No kernel errors this boot", {"kernel_issues": 0}
+    hw = [l for l in body if _HW_ERR.search(l)]
+    if hw:
+        return "FAIL", f"{len(hw)} hardware/filesystem-related error(s), e.g. {hw[0].strip()[:70]}", \
+            {"kernel_issues": len(body)}
+    return "WARN", f"{len(body)} kernel error message(s) this boot", {"kernel_issues": len(body)}
+
+
+def ev_failed_units(text, lines, rc):
+    if "not been booted with systemd" in text:
+        return "INFO", "systemd not in use", {}
+    units = [l.split()[0] for l in lines if l.strip() and re.match(r'^\S+\.\w+\s', l)]
+    if not units:
+        return "OK", "No failed services", {"failed_units": 0}
+    return "WARN", f"{len(units)} failed: {', '.join(units[:4])}", {"failed_units": len(units)}
+
+
+def ev_ping(text, lines, rc):
+    if re.search(r"unknown host|Name or service not known|Temporary failure|Network is unreachable", text, re.I):
+        return "FAIL", "Cannot resolve/reach host (DNS or network down)", {}
+    loss = re.search(r'([\d.]+)% packet loss', text)
+    rtt = re.search(r'=\s*([\d.]+)/([\d.]+)/([\d.]+)', text)
+    if not loss:
+        return ev_default(text, lines, rc)
+    lp = float(loss.group(1))
+    metrics = {"loss_pct": lp}
+    summary = f"{lp:.0f}% packet loss"
+    if rtt:
+        avg = float(rtt.group(2))
+        metrics["rtt_avg_ms"] = avg
+        summary += f", avg {avg:.0f} ms"
+    st = "FAIL" if lp >= 100 else "WARN" if lp > 0 or metrics.get("rtt_avg_ms", 0) > 150 else "OK"
+    return st, summary, metrics
+
+
+def ev_iperf(text, lines, rc):
+    m = re.search(r'([\d.]+)\s+([KMG])bits/sec.*receiver', text)
+    if m:
+        mbps = float(m.group(1)) * {"K": 0.001, "M": 1, "G": 1000}[m.group(2)]
+        return "OK", f"{mbps:.0f} Mbit/s", {"bw_mbps": round(mbps, 1)}
+    if re.search(r"unable to connect|server is busy|error|refused|timed out|Name or service", text, re.I) or rc:
+        return "FAIL", "No iperf3 server reachable - change servers in Settings", {}
+    return ev_default(text, lines, rc)
+
+
+def ev_mtr(text, lines, rc):
+    hops = []
+    for l in lines:
+        m = re.match(r'^\s*(\d+)\.\|--\s+(\S+)\s+([\d.]+)%\s+\d+\s+[\d.]+\s+([\d.]+)', l)
+        if m:
+            hops.append((m.group(2), float(m.group(3)), float(m.group(4))))
+    if not hops:
+        return "FAIL", "mtr produced no data (host unreachable?)", {}
+    host, loss, avg = hops[-1]
+    metrics = {"path_loss_pct": loss, "path_rtt_avg_ms": avg}
+    summary = f"{len(hops)} hops, last-hop loss {loss:.0f}%, avg {avg:.0f} ms"
+    if host == "???":
+        return "WARN", "Destination did not answer (blocked or unreachable)", metrics
+    st = "FAIL" if loss >= 20 else "WARN" if loss > 0 or avg > 150 else "OK"
+    return st, summary, metrics
+
+
+EVALUATORS = {
+    "System Overview": ev_info, "RAM Usage": ev_free, "RAM Details": ev_meminfo,
+    "RAM Stress Test (Short)": ev_stress, "RAM Endurance Test (Long)": ev_stress,
+    "Memtester 512M (x5)": ev_memtester, "Memory Speed": ev_sysbench, "Swap Usage": ev_swap,
+    "CPU Info": ev_lscpu, "CPU Stress Test": ev_stress, "Top Processes": ev_info,
+    "Smart Status": ev_smart, "Disk IOPS (Fio Test)": ev_fio, "Disk Speed (hdparm)": ev_hdparm,
+    "Disk Write Speed (Safe File)": ev_fio, "Disk Random R/W (Safe File)": ev_fio,
+    "Disk Usage": ev_df, "Sensors": ev_sensors, "Battery Health": ev_battery,
+    "Kernel Errors (dmesg)": ev_kernel, "Failed Services (systemd)": ev_failed_units,
+    "Network Ping (Basic)": ev_ping, "Network Bandwidth (iperf3)": ev_iperf,
+    "Network Path Quality (mtr)": ev_mtr, "NVMe Smart Info": ev_nvme,
+}
+
+ADVICE = [
+    ("Smart Status", "Back up important data NOW and plan to replace the drive; run a long SMART self-test."),
+    ("NVMe Smart Info", "Back up important data and check the drive's wear/spare values; replace if worn."),
+    ("Memtester", "Run memtest86+ from boot media; reseat or replace RAM modules."),
+    ("RAM Stress", "Check RAM seating, XMP/overclock settings and cooling."),
+    ("RAM Endurance", "Check RAM seating, XMP/overclock settings and cooling."),
+    ("CPU Stress", "Check CPU cooling, thermal paste, PSU and overclock settings."),
+    ("Sensors", "Clean fans/heatsinks, improve airflow, re-apply thermal paste if needed."),
+    ("Battery", "Battery is worn - consider replacing it."),
+    ("Kernel Errors", "Read details with: sudo dmesg --level=err,crit - disk/RAM/PCIe errors point to hardware."),
+    ("Failed Services", "Inspect with: systemctl status <unit> and journalctl -u <unit>."),
+    ("Disk Usage", "Free disk space (old logs, caches: sudo pacman -Sc, journalctl --vacuum-size=200M)."),
+    ("Disk", "Slow storage: check SMART health, cable/port and power-saving settings."),
+    ("Memory Speed", "Check dual-channel RAM and XMP/EXPO profile in BIOS."),
+    ("RAM Usage", "Close heavy applications or add RAM/swap."),
+    ("Network", "Check cable/Wi-Fi signal, router and ISP; try another target in Settings."),
+]
+
+
+def advice_for(name):
+    for prefix, text in ADVICE:
+        if name.startswith(prefix):
+            return text
+    return ""
+
+
+def evaluate(test_name, lines, rc, stopped):
+    """Returns (status, summary, metrics)."""
+    if stopped:
+        return "SKIP", "Stopped by user", {}
+    base = test_name.split(" [")[0]
+    fn = EVALUATORS.get(base, ev_default)
     try:
-        # Check for sudo requirement heuristics (simple check)
-        if "sudo" in cmd and os.geteuid() != 0:
-             yield "WARNING: This command might require root privileges (sudo)."
-        
-        process = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        for line in process.stdout:
-            yield line.rstrip()
-            if stop_flag and stop_flag["stop"]:
-                process.terminate()
-                process.wait()
-                yield "\n--- Test Terminated by User ---"
-                break
-        if process.poll() is None:
-            process.wait()
-    except FileNotFoundError:
-        yield f"ERROR: Command not found or tool not installed. Command: {cmd}"
+        return fn("\n".join(lines), lines, rc)
     except Exception as e:
-        yield f"ERROR: An exception occurred: {e}"
+        return "INFO", f"(could not analyse output: {e})", {}
 
-def write_log_stream(test_name, lines):
-    """Writes the streamed output to a log file."""
+
+# --------------------------- Logs, compare, reports ---------------------------
+HIGHER_BETTER = {"iops", "bw_mibs", "mem_speed_mibs", "buffered_mbs", "cached_mbs", "bw_mbps",
+                 "avail_mem_pct", "spare_pct", "health_pct"}
+LOWER_BETTER = {"temp_c", "max_temp_c", "lat_avg_us", "rtt_avg_ms", "loss_pct", "path_loss_pct",
+                "path_rtt_avg_ms", "reallocated", "pending", "uncorrectable", "media_errors",
+                "percentage_used", "max_used_pct", "kernel_issues", "failed_units", "swap_used_pct",
+                "memory_errors"}
+LOG_HEADER_RE = re.compile(r'^--- Momo Diagnostics Log: (.*) ---$')
+
+
+def write_log_stream(test_name, lines, exit_code=None, verdict=None, command=None):
+    """Writes the output + verdict header to a log file. Returns the full path (or an error text)."""
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        sanitized_name = test_name.replace(" ", "_").replace("/", "_").replace("(", "").replace(")", "")
-        log_file = LOG_DIR / f"{sanitized_name}_{timestamp}.log"
-        
+        sanitized = re.sub(r'[^A-Za-z0-9_.-]', '', test_name.replace(" ", "_"))
+        log_file = LOG_DIR / f"{sanitized}_{timestamp}.log"
         with log_file.open("w", encoding="utf-8") as f:
             f.write(f"--- Momo Diagnostics Log: {test_name} ---\n")
             f.write(f"Date: {timestamp}\n")
+            if exit_code is not None:
+                f.write(f"Exit code: {exit_code}\n")
+            if verdict:
+                f.write(f"Verdict: {verdict[0]}\n")
+                f.write(f"Summary: {verdict[1]}\n")
+                f.write(f"Metrics: {json.dumps(verdict[2])}\n")
+            if command:
+                f.write(f"Command: {command}\n")
             f.write("-" * 50 + "\n")
             for line in lines:
                 f.write(line + "\n")
             f.write("-" * 50 + "\n")
-        return log_file.name
+        return str(log_file)
     except Exception as e:
         return f"Failed to write log: {e}"
 
+
+def parse_log(path, with_body=False):
+    info = {"path": Path(path), "test": Path(path).stem, "date": "", "rc": None,
+            "status": "-", "summary": "", "metrics": {}, "body": []}
+    try:
+        all_lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return info
+    sep = None
+    for i, ln in enumerate(all_lines[:16]):
+        m = LOG_HEADER_RE.match(ln)
+        if m:
+            info["test"] = m.group(1)
+        elif ln.startswith("Date: "):
+            info["date"] = ln[6:].strip()
+        elif ln.startswith("Exit code: "):
+            info["rc"] = ln[11:].strip()
+        elif ln.startswith("Verdict: "):
+            info["status"] = ln[9:].strip()
+        elif ln.startswith("Summary: "):
+            info["summary"] = ln[9:].strip()
+        elif ln.startswith("Metrics: "):
+            try:
+                info["metrics"] = json.loads(ln[9:])
+            except ValueError:
+                pass
+        elif ln == "-" * 50:
+            sep = i
+            break
+    if with_body and sep is not None:
+        body = all_lines[sep + 1:]
+        if body and body[-1] == "-" * 50:
+            body = body[:-1]
+        info["body"] = body
+    return info
+
+
+def list_logs(limit=500):
+    try:
+        files = sorted(LOG_DIR.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    except OSError:
+        return []
+    return [parse_log(p) for p in files]
+
+
+def find_previous_log(test_name):
+    for info in list_logs(300):
+        if info["test"] == test_name and info["metrics"]:
+            return info
+    return None
+
+
+def compare_metrics(old, new):
+    """Returns (lines, worse_count)."""
+    out, worse = [], 0
+    for k in sorted(set(old) | set(new)):
+        o, n = old.get(k), new.get(k)
+        if o is None or n is None:
+            out.append(f"{k:<20} {o if o is not None else '-':>10} -> {n if n is not None else '-':>10}")
+            continue
+        delta = n - o
+        pct = (delta / o * 100) if o else None
+        tag = "same"
+        significant = (pct is not None and abs(pct) >= 5) or (o == 0 and n != 0)
+        if significant:
+            if k in HIGHER_BETTER:
+                tag = "BETTER" if delta > 0 else "WORSE"
+            elif k in LOWER_BETTER:
+                tag = "BETTER" if delta < 0 else "WORSE"
+            else:
+                tag = "changed"
+        if tag == "WORSE":
+            worse += 1
+        pct_txt = f"({pct:+.1f}%)" if pct is not None else ""
+        out.append(f"{k:<20} {o:>10.2f} -> {n:>10.2f} {pct_txt:>10}  [{tag}]")
+    return out, worse
+
+
+def gather_system_info():
+    info = {"Host": platform.node(), "Kernel": platform.release()}
+    try:
+        for l in Path("/etc/os-release").read_text().splitlines():
+            if l.startswith("PRETTY_NAME="):
+                info["OS"] = l.split("=", 1)[1].strip('"')
+    except OSError:
+        pass
+    try:
+        for l in Path("/proc/cpuinfo").read_text().splitlines():
+            if l.startswith("model name"):
+                info["CPU"] = l.split(":", 1)[1].strip()
+                break
+        mt = re.search(r'MemTotal:\s+(\d+)', Path("/proc/meminfo").read_text())
+        if mt:
+            info["RAM"] = f"{int(mt.group(1)) / 1048576:.1f} GiB"
+        up = float(Path("/proc/uptime").read_text().split()[0])
+        info["Uptime"] = f"{int(up // 86400)}d {int(up % 86400 // 3600)}h {int(up % 3600 // 60)}m"
+    except (OSError, ValueError):
+        pass
+    info["Momo"] = APP_VERSION
+    info["Running as root"] = "yes" if os.geteuid() == 0 else "no (some tests need sudo)"
+    return info
+
+
+def overall_verdict(results):
+    worst = max((STATUS_ORDER.get(r["status"], 0) for r in results), default=0)
+    return {3: "PROBLEMS FOUND", 2: "ATTENTION NEEDED", 1: "HEALTHY"}.get(worst, "NO DATA")
+
+
+def build_report_text(results, title, started, duration):
+    info = gather_system_info()
+    counts = {s: sum(1 for r in results if r["status"] == s) for s in ("OK", "WARN", "FAIL", "INFO", "SKIP")}
+    out = [f"MOMO DIAGNOSTIC REPORT - {title}", "=" * 64,
+           f"Date: {started.strftime('%Y-%m-%d %H:%M:%S')}   Duration: {int(duration)}s", ""]
+    out += [f"{k:<16}{v}" for k, v in info.items()]
+    out += ["", f"OVERALL: {overall_verdict(results)}",
+            f"OK {counts['OK']}  |  WARN {counts['WARN']}  |  FAIL {counts['FAIL']}  |  "
+            f"INFO {counts['INFO']}  |  SKIPPED {counts['SKIP']}", "", "RESULTS", "-" * 64]
+    for r in results:
+        out.append(f"[{r['status']:<4}] {r['test']}: {r['summary']}")
+        for c in r.get("changes", []):
+            out.append(f"         vs previous: {c}")
+    problems = [r for r in results if r["status"] in ("WARN", "FAIL")]
+    if problems:
+        out += ["", "RECOMMENDATIONS", "-" * 64]
+        seen = set()
+        for r in sorted(problems, key=lambda x: -STATUS_ORDER[x["status"]]):
+            adv = advice_for(r["test"])
+            if adv and adv not in seen:
+                seen.add(adv)
+                out.append(f"* {r['test']} ({r['status']}): {adv}")
+    out += ["", f"Logs: {LOG_DIR}"]
+    return out
+
+
+def build_report_html(text_lines, results):
+    colors = {"OK": "#1a7f37", "WARN": "#b08800", "FAIL": "#cf222e", "INFO": "#0969da", "SKIP": "#6e7781"}
+    rows = "".join(
+        f"<tr><td style='color:{colors.get(r['status'], '#000')};font-weight:bold'>{html.escape(r['status'])}</td>"
+        f"<td>{html.escape(r['test'])}</td><td>{html.escape(r['summary'])}</td></tr>" for r in results)
+    head = html.escape("\n".join(text_lines[:text_lines.index('RESULTS') if 'RESULTS' in text_lines else 12]))
+    tail = ""
+    if "RECOMMENDATIONS" in text_lines:
+        i = text_lines.index("RECOMMENDATIONS")
+        tail = "<h2>Recommendations</h2><pre>" + html.escape("\n".join(text_lines[i + 2:])) + "</pre>"
+    return ("<!doctype html><html><head><meta charset='utf-8'><title>Momo Report</title>"
+            "<style>body{font-family:sans-serif;max-width:900px;margin:2em auto;padding:0 1em}"
+            "table{border-collapse:collapse;width:100%}td{border-bottom:1px solid #ddd;padding:6px}"
+            "pre{background:#f6f8fa;padding:1em;overflow:auto}</style></head><body>"
+            f"<h1>Momo Diagnostic Report</h1><pre>{head}</pre><h2>Results</h2><table>{rows}</table>{tail}"
+            "</body></html>")
+
+
+def save_report(results, title, started, duration):
+    """Writes TXT + HTML reports. Returns (txt_path, html_path) or (None, None)."""
+    try:
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = started.strftime("%Y-%m-%d_%H-%M-%S")
+        lines = build_report_text(results, title, started, duration)
+        txt = REPORT_DIR / f"report_{stamp}.txt"
+        htm = REPORT_DIR / f"report_{stamp}.html"
+        txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        htm.write_text(build_report_html(lines, results), encoding="utf-8")
+        return str(txt), str(htm), lines
+    except OSError as e:
+        return None, None, [f"Could not save report: {e}"]
+
+
+# --------------------------- Screens ---------------------------
+STATUS_ATTR = {}  # filled by init_colors()
+
+
+def init_colors():
+    global STATUS_ATTR
+    try:
+        curses.start_color()
+        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        curses.init_pair(2, curses.COLOR_GREEN, bg)
+        curses.init_pair(3, curses.COLOR_YELLOW, bg)
+        curses.init_pair(4, curses.COLOR_RED, bg)
+        curses.init_pair(5, curses.COLOR_CYAN, bg)
+        STATUS_ATTR = {"OK": curses.color_pair(2) | curses.A_BOLD, "WARN": curses.color_pair(3) | curses.A_BOLD,
+                       "FAIL": curses.color_pair(4) | curses.A_BOLD, "INFO": curses.color_pair(5),
+                       "SKIP": curses.A_DIM}
+    except curses.error:
+        STATUS_ATTR = {"OK": curses.A_BOLD, "WARN": curses.A_BOLD, "FAIL": curses.A_BOLD,
+                       "INFO": 0, "SKIP": curses.A_DIM}
+
+
 def show_message(stdscr, message):
-    """Displays a modal-like message box and waits for user input."""
-    stdscr.clear()
+    stdscr.timeout(-1)
+    stdscr.erase()
     stdscr.border(0)
     lines = message.split('\n')
-    
     max_y, max_x = stdscr.getmaxyx()
-    start_y = max(2, (max_y - (len(lines) + 5)) // 2) 
-
+    start_y = max(2, (max_y - (len(lines) + 5)) // 2)
     for i, line in enumerate(lines):
-        try:
-            x_pos = max(2, (max_x - len(line)) // 2)
-            stdscr.addstr(start_y + i, x_pos, line[:max_x-4])
-        except curses.error:
-            pass
-    
+        safe_addstr(stdscr, start_y + i, max(2, (max_x - len(line)) // 2), line)
     prompt_text = "Press any key to continue..."
-    prompt_x = max(2, (max_x - len(prompt_text)) // 2)
-    stdscr.addstr(start_y + len(lines) + 2, prompt_x, prompt_text, curses.A_BOLD)
-    
+    safe_addstr(stdscr, start_y + len(lines) + 2, max(2, (max_x - len(prompt_text)) // 2),
+                prompt_text, curses.A_BOLD)
     stdscr.refresh()
     stdscr.getch()
+
+
+def confirm(stdscr, message):
+    stdscr.timeout(-1)
+    stdscr.erase()
+    stdscr.border(0)
+    max_y, _ = stdscr.getmaxyx()
+    safe_addstr(stdscr, max_y // 2 - 1, 2, message, curses.A_BOLD)
+    safe_addstr(stdscr, max_y // 2 + 1, 2, "[y] Yes   [n] No")
+    stdscr.refresh()
+    while True:
+        c = stdscr.getch()
+        if c in (ord('y'), ord('Y')):
+            return True
+        if c in (ord('n'), ord('N'), ord('q'), ord('Q'), 27):
+            return False
+
+
+def draw_lines(stdscr, title, lines, offset, status="", footer=""):
+    """Scrollable text screen. Items may be str or (str, attr)."""
+    stdscr.erase()
+    stdscr.border(0)
+    max_y, _ = stdscr.getmaxyx()
+    view_h = max(1, max_y - 5)
+    safe_addstr(stdscr, 1, 2, title, curses.A_BOLD)
+    if status:
+        safe_addstr(stdscr, 2, 2, status, curses.A_DIM)
+    for i in range(view_h):
+        idx = offset + i
+        if idx >= len(lines):
+            break
+        item = lines[idx]
+        text, attr = item if isinstance(item, tuple) else (item, 0)
+        safe_addstr(stdscr, 3 + i, 2, text, attr)
+    safe_addstr(stdscr, max_y - 2, 2, footer, curses.A_DIM)
+    stdscr.refresh()
+    return view_h
+
+
+def view_text(stdscr, title, lines, footer="↑↓/PgUp/PgDn/Home/End: scroll | Q or Enter: back"):
+    stdscr.timeout(-1)
+    offset = 0
+    while True:
+        max_y, _ = stdscr.getmaxyx()
+        view_h = max(1, max_y - 5)
+        max_off = max(0, len(lines) - view_h)
+        offset = min(max(0, offset), max_off)
+        draw_lines(stdscr, title, lines, offset,
+                   status=f"Lines {min(len(lines), offset + 1)}-{min(len(lines), offset + view_h)} of {len(lines)}",
+                   footer=footer)
+        c = stdscr.getch()
+        if c in (ord('q'), ord('Q'), 10, 13, curses.KEY_ENTER, 27):
+            return
+        elif c == curses.KEY_UP:
+            offset -= 1
+        elif c == curses.KEY_DOWN:
+            offset += 1
+        elif c == curses.KEY_PPAGE:
+            offset -= view_h
+        elif c == curses.KEY_NPAGE:
+            offset += view_h
+        elif c == curses.KEY_HOME:
+            offset = 0
+        elif c == curses.KEY_END:
+            offset = max_off
+
+
+def select_device(stdscr, title, devices):
+    stdscr.timeout(-1)
+    sel = 0
+    while True:
+        stdscr.erase()
+        safe_addstr(stdscr, 1, 2, title, curses.A_BOLD)
+        for i, d in enumerate(devices):
+            label = f"{i+1}. {d['path']}  {d['size']}  {d['model']}".rstrip()
+            safe_addstr(stdscr, 3 + i, 2, label, curses.A_REVERSE if i == sel else curses.A_NORMAL)
+        safe_addstr(stdscr, len(devices) + 4, 2, "↑↓ + Enter, or press a number. 'c' to Cancel.")
+        stdscr.refresh()
+        c = stdscr.getch()
+        if c in (ord('c'), ord('C'), 27):
+            return None
+        elif c == curses.KEY_UP:
+            sel = max(0, sel - 1)
+        elif c == curses.KEY_DOWN:
+            sel = min(len(devices) - 1, sel + 1)
+        elif c in (curses.KEY_ENTER, 10, 13):
+            return devices[sel]
+        elif 49 <= c <= 57 and c - 49 < len(devices):
+            return devices[c - 49]
+
+
+def select_disk(stdscr):
+    devices = get_block_devices("sata")
+    if not devices:
+        show_message(stdscr, "No SATA/HDD disks found for testing.")
+        return None
+    d = select_device(stdscr, "Select Disk to Test (SATA/HDD):", devices)
+    return d["name"] if d else None
+
+
+def select_nvme(stdscr):
+    devices = get_block_devices("nvme")
+    if not devices:
+        show_message(stdscr, "No NVMe devices found.")
+        return None
+    d = select_device(stdscr, "Select NVMe Device to Test:", devices)
+    return d["path"] if d else None
+
+
+def get_duration_input(stdscr, test_name, default_duration):
+    stdscr.timeout(-1)
+    digits = ""
+    while True:
+        stdscr.erase()
+        safe_addstr(stdscr, 2, 2, f"{test_name} is a timed stress test.", curses.A_BOLD)
+        safe_addstr(stdscr, 3, 2, f"Current duration is {default_duration} seconds (max {MAX_DURATION}).")
+        safe_addstr(stdscr, 5, 2, f"New duration in seconds (Enter = keep, Esc = cancel): {digits}")
+        stdscr.refresh()
+        c = stdscr.getch()
+        if c in (curses.KEY_ENTER, 10, 13):
+            break
+        elif c == 27:
+            return default_duration
+        elif c in (curses.KEY_BACKSPACE, 127, 8, curses.KEY_DC):
+            digits = digits[:-1]
+        elif 48 <= c <= 57 and len(digits) < 6:
+            digits += chr(c)
+    if not digits:
+        return default_duration
+    return min(max(1, int(digits)), MAX_DURATION)
+
+
+def get_text_input(stdscr, title, hint, current, validator):
+    """Text prompt with validation. Returns the new value, or `current` if cancelled/empty."""
+    stdscr.timeout(-1)
+    text, err = "", ""
+    while True:
+        stdscr.erase()
+        safe_addstr(stdscr, 2, 2, title, curses.A_BOLD)
+        safe_addstr(stdscr, 3, 2, hint, curses.A_DIM)
+        safe_addstr(stdscr, 4, 2, f"Current: {current}")
+        safe_addstr(stdscr, 6, 2, "New value (Enter = keep, Esc = cancel): " + text)
+        if err:
+            safe_addstr(stdscr, 8, 2, err, STATUS_ATTR.get("FAIL", 0))
+        stdscr.refresh()
+        c = stdscr.getch()
+        if c in (curses.KEY_ENTER, 10, 13):
+            if not text:
+                return current
+            ok, msg = validator(text)
+            if ok:
+                return text
+            err = msg
+        elif c == 27:
+            return current
+        elif c in (curses.KEY_BACKSPACE, 127, 8):
+            text, err = text[:-1], ""
+        elif 32 <= c < 127 and len(text) < 200:
+            text, err = text + chr(c), ""
+
 
 def show_welcome(stdscr):
-    """Displays an animated welcome screen."""
-    stdscr.clear()
+    stdscr.erase()
     stdscr.border(0)
     curses.curs_set(0)
-
-    logo = [
-        r"   Helwan Linux Momo    "
-    ]
-
+    logo = [f"   Helwan Linux Momo  v{APP_VERSION}   "]
     features = [
-        "",
-        "Deep Diagnostics Version (IOPS, Endurance, Bandwidth)!",
-        "",
-        "Key Features:",
-        # 💡 Correction: Added the crucial Sudo warning in English.
-        "Recommended to run with sudo (sudo momo) for Disk and NVMe tests.",
-        # -----------------------------------------------------------------------------------------------------
-        "  • Deep Storage Check (fio IOPS & SMART)",
-        "  • Deep Network Check (iperf3 & mtr)",
-        "  • Extended Endurance Tests (Configurable Long Stress)",
-        "  • Auto Logs & Persistent Configurations",
-        "",
-        "Press any key to start..."
+        "", "Smart Diagnostics: every test ends with OK / WARN / FAIL!", "", "Key Features:",
+        "Recommended to run with sudo (sudo momo) for Disk, NVMe and kernel-log tests.",
+        "  • Quick Health Check (~1 min) and Full Diagnosis with a saved report",
+        "  • SMART / NVMe wear / temperature / memory / network verdicts",
+        "  • Safe disk speed tests on a temporary file (raw disks are never written)",
+        "  • Log browser with run-to-run comparison (press L)",
+        "  • Configurable servers and paths (Settings)", "", "Press any key to start...",
     ]
-
     lines = logo + [""] + features
-
     max_y, max_x = stdscr.getmaxyx()
     start_y = max(2, (max_y - len(lines)) // 2)
-
     for i, line in enumerate(lines):
-        try:
-            x = max(2, (max_x - len(line)) // 2)
-            style = curses.A_BOLD if i < len(logo) else curses.A_NORMAL
-            stdscr.addstr(start_y + i, x, line, style)
-            stdscr.refresh()
-            time.sleep(0.07)
-        except curses.error:
-            pass
-
-    time.sleep(0.3)
-    stdscr.nodelay(False)
+        style = curses.A_BOLD if i < len(logo) else curses.A_NORMAL
+        safe_addstr(stdscr, start_y + i, max(2, (max_x - len(line)) // 2), line, style)
+        stdscr.refresh()
+        time.sleep(0.05)
+    time.sleep(0.2)
+    stdscr.timeout(-1)
     stdscr.getch()
-    stdscr.clear()
+    stdscr.erase()
     stdscr.refresh()
+
 
 # --------------------------- Main Application Class --------------------------
 class MomoApp:
     def __init__(self, stdscr):
         self.stdscr = stdscr
         curses.curs_set(0)
-        self.height, self.width = stdscr.getmaxyx()
+        init_colors()
         self.current_selection = 0
-        self.scroll_offset = 0  # <--- NEW: Tracks the top line displayed for scrolling
-        curses.start_color()
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        self.scroll_offset = 0
+        self.last_stopped = False
+        self.last_status = {}  # test name -> status (this session), shown as a badge in the menu
+
+    # ---- menu ----
+    def menu_entries(self):
+        e = [(name, "test", i) for i, (name, _, _) in enumerate(TESTS)]
+        e += [("Quick Health Check (fast, ~1 min)", "quick", None),
+              ("Run All Tests (Full Diagnosis)", "all", None),
+              ("View Logs & Compare", "logs", None),
+              ("Settings (Servers & Paths)", "settings", None),
+              ("Configure Stress Test Durations", "durations", None),
+              ("Exit Momo", "exit", None)]
+        return e
 
     def draw_menu(self):
-        """Draws the main menu with scrolling support."""
-        self.stdscr.clear()
+        self.stdscr.erase()
         self.stdscr.border(0)
-        max_y, max_x = self.stdscr.getmaxyx()
-        
-        self.stdscr.addstr(1, 2, "Momo - Helwan Linux Deep Diagnostics", curses.A_BOLD)
-        
-        # Aggregate all menu items
-        menu_items = [name for name, _, _ in TESTS]
-        menu_items.append("Configure Stress Test Durations")
-        menu_items.append("Run All Tests (Full Diagnosis)")
-        menu_items.append("Exit Momo")
-
+        max_y, _ = self.stdscr.getmaxyx()
+        safe_addstr(self.stdscr, 1, 2, f"Momo v{APP_VERSION} - Helwan Linux Smart Diagnostics", curses.A_BOLD)
+        entries = self.menu_entries()
         start_y = 3
-        
-        # Calculate available lines for items (reserving space for header and footer)
-        display_lines = max_y - start_y - 3 
-        
-        # 💡 Scrolling Logic: Adjust offset to keep selection visible
+        display_lines = max(1, max_y - start_y - 3)
         if self.current_selection < self.scroll_offset:
             self.scroll_offset = self.current_selection
         if self.current_selection >= self.scroll_offset + display_lines:
             self.scroll_offset = self.current_selection - display_lines + 1
-
-        # Draw only the visible portion of the menu
         for i in range(display_lines):
-            menu_index = self.scroll_offset + i
-            if menu_index >= len(menu_items):
+            mi = self.scroll_offset + i
+            if mi >= len(entries):
                 break
-                
-            item = menu_items[menu_index]
-            x = 4
-            y = start_y + i
+            label, kind, arg = entries[mi]
             style = curses.A_NORMAL
-            
-            item_display = item
-            
-            # Check for missing tools
-            if menu_index < len(TESTS):
-                tool = TESTS[menu_index][2]
-                if not check_tool_available(tool):
-                    item_display = f"[MISSING] {item}"
+            shown = label
+            if kind == "test":
+                if not check_tool_available(TESTS[arg][2]):
+                    shown = f"[MISSING] {label}"
                     style |= curses.A_DIM
-            
-            # Display duration for stress tests
-            if item in STRESS_TESTS:
-                item_display = f"{item} ({STRESS_TESTS[item]}s)"
-
-            # Apply selection highlighting
-            if menu_index == self.current_selection:
+                if label in STRESS_TESTS:
+                    shown = f"{shown} ({STRESS_TESTS[label]}s)"
+            if mi == self.current_selection:
                 style |= curses.color_pair(1) | curses.A_BOLD
-
-            try:
-                self.stdscr.addstr(y, x, item_display[:max_x-x-2], style)
-            except curses.error:
-                pass
-                
-        self.stdscr.addstr(max_y - 2, 2, "Use ↑↓ to navigate/scroll, Enter to select, 'A' for All, 'Q' to quit.", curses.A_DIM)
+            safe_addstr(self.stdscr, start_y + i, 4, shown.ljust(44) if kind == "test" else shown, style)
+            if kind == "test" and label in self.last_status:
+                st = self.last_status[label]
+                safe_addstr(self.stdscr, start_y + i, 49, f"[{st}]", STATUS_ATTR.get(st, 0))
+        safe_addstr(self.stdscr, max_y - 2, 2,
+                    "↑↓ move | Enter run | F quick | A all | L logs | S settings | Q quit", curses.A_DIM)
         self.stdscr.refresh()
 
     def run_menu(self):
-        """Handles menu navigation and user input, including scrolling."""
         while True:
             self.draw_menu()
-            self.stdscr.nodelay(False)
+            self.stdscr.timeout(-1)
             c = self.stdscr.getch()
-            
-            num_tests = len(TESTS)
-            configure_index = num_tests
-            run_all_index = num_tests + 1
-            exit_index = num_tests + 2
-            menu_items_count = exit_index + 1
-            
-            # Scrolling logic setup
-            max_y, max_x = self.stdscr.getmaxyx()
-            start_y = 3
-            display_lines = max_y - start_y - 3
-
+            entries = self.menu_entries()
             if c == curses.KEY_UP:
                 self.current_selection = max(0, self.current_selection - 1)
-                # Scroll up if selection is out of view
-                if self.current_selection < self.scroll_offset:
-                    self.scroll_offset = self.current_selection
             elif c == curses.KEY_DOWN:
-                self.current_selection = min(menu_items_count - 1, self.current_selection + 1)
-                # Scroll down if selection is out of view
-                if self.current_selection >= self.scroll_offset + display_lines:
-                    self.scroll_offset = self.current_selection - display_lines + 1
+                self.current_selection = min(len(entries) - 1, self.current_selection + 1)
+            elif c == curses.KEY_HOME:
+                self.current_selection = 0
+            elif c == curses.KEY_END:
+                self.current_selection = len(entries) - 1
             elif c in (curses.KEY_ENTER, 10, 13):
-                if self.current_selection < num_tests:
-                    self.run_test(self.current_selection, use_default_settings=False)
-                elif self.current_selection == configure_index:
-                    self.configure_stress_durations()
-                elif self.current_selection == run_all_index:
+                kind, arg = entries[self.current_selection][1:]
+                if kind == "test":
+                    self.run_test(arg, use_default_settings=False)
+                elif kind == "quick":
+                    self.run_quick()
+                elif kind == "all":
                     self.run_all()
-                elif self.current_selection == exit_index:
+                elif kind == "logs":
+                    self.browse_logs()
+                elif kind == "settings":
+                    self.settings_menu()
+                elif kind == "durations":
+                    self.configure_stress_durations()
+                elif kind == "exit":
                     break
             elif c in (ord('a'), ord('A')):
                 self.run_all()
+            elif c in (ord('f'), ord('F')):
+                self.run_quick()
+            elif c in (ord('l'), ord('L')):
+                self.browse_logs()
+            elif c in (ord('s'), ord('S')):
+                self.settings_menu()
             elif c in (ord('q'), ord('Q')):
                 break
-            
-            if c == curses.KEY_RESIZE:
-                self.height, self.width = self.stdscr.getmaxyx()
-                # Re-calculate scroll offset to stay within bounds after resize
-                self.scroll_offset = min(self.scroll_offset, max(0, menu_items_count - display_lines))
 
-            time.sleep(0.01)
-
+    # ---- settings ----
     def configure_stress_durations(self):
-        """Allows user to set custom durations for stress tests and saves them."""
         changed = False
-        for test_name, current_duration in STRESS_TESTS.items():
-            new_duration = get_duration_input(self.stdscr, test_name, current_duration)
-            if new_duration != current_duration:
-                STRESS_TESTS[test_name] = new_duration
+        for test_name, current in list(STRESS_TESTS.items()):
+            new = get_duration_input(self.stdscr, test_name, current)
+            if new != current:
+                STRESS_TESTS[test_name] = new
                 changed = True
-            
         if changed:
             save_config()
             show_message(self.stdscr, "Stress test durations updated and saved.")
         else:
             show_message(self.stdscr, "No changes made to stress test durations.")
 
-    def run_test(self, index, use_default_settings=False):
-        """Executes a single test with non-blocking UI and ANSI escape filtering."""
-        test_name, cmd, tool = TESTS[index]
-        
-        # التحقق من الأداة واختيار القرص (نفس الكود السابق)
-        if not check_tool_available(tool):
-            message = f"Error: Tool '{tool}' not found."
-            if use_default_settings: return message
-            else: show_message(self.stdscr, message); return
+    def settings_menu(self):
+        sel = 0
+        while True:
+            self.stdscr.timeout(-1)
+            self.stdscr.erase()
+            self.stdscr.border(0)
+            safe_addstr(self.stdscr, 1, 2, "Settings", curses.A_BOLD)
+            for i, (key, label, _v) in enumerate(SETTINGS_META):
+                style = curses.A_REVERSE if i == sel else curses.A_NORMAL
+                safe_addstr(self.stdscr, 3 + i * 2, 4, label, style | curses.A_BOLD)
+                safe_addstr(self.stdscr, 4 + i * 2, 6, str(SETTINGS[key]))
+            max_y, _ = self.stdscr.getmaxyx()
+            safe_addstr(self.stdscr, max_y - 2, 2, "↑↓ select | Enter edit | R reset to defaults | Q back",
+                        curses.A_DIM)
+            self.stdscr.refresh()
+            c = self.stdscr.getch()
+            if c == curses.KEY_UP:
+                sel = max(0, sel - 1)
+            elif c == curses.KEY_DOWN:
+                sel = min(len(SETTINGS_META) - 1, sel + 1)
+            elif c in (curses.KEY_ENTER, 10, 13):
+                key, label, validator = SETTINGS_META[sel]
+                new = get_text_input(self.stdscr, label, "Esc cancels. Values are validated.",
+                                     SETTINGS[key], validator)
+                if str(new) != str(SETTINGS[key]):
+                    SETTINGS[key] = int(new) if key == "file_test_size_mb" else new
+                    save_config()
+            elif c in (ord('r'), ord('R')):
+                if confirm(self.stdscr, "Reset all settings to defaults?"):
+                    SETTINGS.clear()
+                    SETTINGS.update(DEFAULT_SETTINGS)
+                    save_config()
+            elif c in (ord('q'), ord('Q'), 27):
+                return
 
-        disk_or_nvme = None
+    # ---- logs ----
+    def browse_logs(self):
+        sel, top, marked = 0, 0, []
+        while True:
+            logs = list_logs()
+            self.stdscr.timeout(-1)
+            self.stdscr.erase()
+            self.stdscr.border(0)
+            max_y, _ = self.stdscr.getmaxyx()
+            safe_addstr(self.stdscr, 1, 2, f"Logs ({len(logs)})  - {LOG_DIR}", curses.A_BOLD)
+            if not logs:
+                safe_addstr(self.stdscr, 3, 4, "No logs yet. Run a test first.")
+                safe_addstr(self.stdscr, max_y - 2, 2, "Q: back", curses.A_DIM)
+                self.stdscr.refresh()
+                if self.stdscr.getch() in (ord('q'), ord('Q'), 27, 10, 13):
+                    return
+                continue
+            sel = min(sel, len(logs) - 1)
+            rows = max(1, max_y - 6)
+            top = min(max(0, top), max(0, len(logs) - rows))
+            if sel < top:
+                top = sel
+            if sel >= top + rows:
+                top = sel - rows + 1
+            for i in range(rows):
+                idx = top + i
+                if idx >= len(logs):
+                    break
+                lg = logs[idx]
+                mark = "*" if str(lg["path"]) in marked else " "
+                st = lg["status"]
+                text = f"{mark} {lg['date']}  [{st:<4}] {lg['test']}  {lg['summary']}"
+                attr = curses.A_REVERSE if idx == sel else STATUS_ATTR.get(st, 0)
+                safe_addstr(self.stdscr, 3 + i, 2, text, attr)
+            safe_addstr(self.stdscr, max_y - 3, 2,
+                        f"Marked for compare: {len(marked)}/2", curses.A_DIM)
+            safe_addstr(self.stdscr, max_y - 2, 2,
+                        "Enter view | C mark/compare 2 runs | D delete | X clear marks | Q back", curses.A_DIM)
+            self.stdscr.refresh()
+            c = self.stdscr.getch()
+            if c == curses.KEY_UP:
+                sel = max(0, sel - 1)
+            elif c == curses.KEY_DOWN:
+                sel = min(len(logs) - 1, sel + 1)
+            elif c == curses.KEY_PPAGE:
+                sel = max(0, sel - rows)
+            elif c == curses.KEY_NPAGE:
+                sel = min(len(logs) - 1, sel + rows)
+            elif c == curses.KEY_HOME:
+                sel = 0
+            elif c == curses.KEY_END:
+                sel = len(logs) - 1
+            elif c in (curses.KEY_ENTER, 10, 13):
+                full = parse_log(logs[sel]["path"], with_body=True)
+                head = [(f"[{full['status']}] {full['summary']}", STATUS_ATTR.get(full["status"], 0)), ""]
+                view_text(self.stdscr, f"{full['test']}  ({full['date']})", head + full["body"])
+            elif c in (ord('c'), ord('C')):
+                p = str(logs[sel]["path"])
+                if p in marked:
+                    marked.remove(p)
+                else:
+                    marked.append(p)
+                if len(marked) == 2:
+                    self.compare_logs(marked[0], marked[1])
+                    marked = []
+            elif c in (ord('x'), ord('X')):
+                marked = []
+            elif c in (ord('d'), ord('D')):
+                if confirm(self.stdscr, f"Delete this log?  {logs[sel]['path'].name}"):
+                    try:
+                        logs[sel]["path"].unlink()
+                    except OSError as e:
+                        show_message(self.stdscr, f"Could not delete: {e}")
+            elif c in (ord('q'), ord('Q'), 27):
+                return
+
+    def compare_logs(self, p1, p2):
+        a, b = parse_log(p1, True), parse_log(p2, True)
+        if a["test"] != b["test"]:
+            show_message(self.stdscr, "Pick two logs of the SAME test to compare.")
+            return
+        if a["date"] > b["date"]:
+            a, b = b, a
+        out = [(f"Comparing: {a['test']}", curses.A_BOLD), f"OLD: {a['date']}  [{a['status']}] {a['summary']}",
+               f"NEW: {b['date']}  [{b['status']}] {b['summary']}", ""]
+        mlines, worse = compare_metrics(a["metrics"], b["metrics"])
+        if mlines:
+            out.append(("Metrics (old -> new)", curses.A_BOLD))
+            out += [(l, STATUS_ATTR["FAIL"] if "[WORSE]" in l else STATUS_ATTR["OK"] if "[BETTER]" in l else 0)
+                    for l in mlines]
+            out.append("")
+            out.append((f"{worse} metric(s) got worse." if worse else "Nothing got worse.",
+                        STATUS_ATTR["FAIL"] if worse else STATUS_ATTR["OK"]))
+        else:
+            out.append("No numeric metrics stored for these runs (older logs).")
+        diff = list(difflib.unified_diff(a["body"], b["body"], "old", "new", n=0, lineterm=""))
+        if diff:
+            out += ["", ("Output differences", curses.A_BOLD)] + diff[:200]
+            if len(diff) > 200:
+                out.append(f"... ({len(diff) - 200} more lines)")
+        view_text(self.stdscr, "Compare runs", out)
+
+    # ---- running tests ----
+    def run_test(self, index, use_default_settings=False, progress=None, target=None):
+        """Runs one test. Batch mode returns a result dict; interactive mode returns None."""
+        test_name, cmd, tool = TESTS[index]
+        display = test_name
+        self.last_stopped = False
+
+        def result(status, summary, metrics=None, changes=None, rc=None):
+            return {"test": display, "status": status, "summary": summary,
+                    "metrics": metrics or {}, "changes": changes or [], "rc": rc}
+
+        def fail(msg, status="SKIP"):
+            if use_default_settings:
+                return result(status, msg)
+            show_message(self.stdscr, msg)
+            return None
+
+        if not check_tool_available(tool):
+            return fail(f"Tool '{tool}' not installed")
+
         if test_name in DISK_TESTS or test_name in NVME_TESTS:
             is_nvme = test_name in NVME_TESTS
-            devices = get_nvme_devices() if is_nvme else get_disks()
-            if not devices: return
-            disk_or_nvme = devices[0] if use_default_settings else (select_nvme(self.stdscr) if is_nvme else select_disk(self.stdscr))
-            if disk_or_nvme is None: return
-            
-            if is_nvme: cmd = cmd.format(device=disk_or_nvme)
+            if target is None:
+                devices = get_nvme_devices() if is_nvme else get_disks()
+                if not devices:
+                    return fail("No NVMe devices found." if is_nvme else "No SATA/HDD disks found for testing.")
+                target = devices[0] if use_default_settings else \
+                    (select_nvme(self.stdscr) if is_nvme else select_disk(self.stdscr))
+                if target is None:
+                    return result("SKIP", "Cancelled") if use_default_settings else None
+            display = f"{test_name} [{os.path.basename(target)}]"
+            if is_nvme:
+                cmd = fill(cmd, device=target)
+            elif "{disk}" in cmd:
+                cmd = fill(cmd, disk=target)
             else:
-                if "{disk}" in cmd: cmd = cmd.format(disk=disk_or_nvme)
-                else: cmd = cmd.replace("/dev/sda", f"/dev/{disk_or_nvme}")
+                cmd = cmd.replace("/dev/sda", f"/dev/{target}")
 
         if test_name in STRESS_TESTS:
-            default_dur = STRESS_TESTS[test_name]
-            duration = default_dur if use_default_settings else get_duration_input(self.stdscr, test_name, default_dur)
-            cmd = cmd.format(duration=duration)
+            dur = STRESS_TESTS[test_name]
+            duration = dur if use_default_settings else get_duration_input(self.stdscr, test_name, dur)
+            cmd = fill(cmd, duration=duration)
 
-        # إعداد الشاشة
-        self.stdscr.clear()
-        max_y, max_x = self.stdscr.getmaxyx()
-        self.stdscr.addstr(1, 2, f"Running: {test_name} (Q/S to Stop)", curses.A_BOLD)
-        self.stdscr.refresh()
+        cleanup = []
+        if "{tmpfile}" in cmd:
+            tdir, size = Path(SETTINGS["test_dir"]), int(SETTINGS["file_test_size_mb"])
+            try:
+                tdir.mkdir(parents=True, exist_ok=True)
+                free_mb = shutil.disk_usage(tdir).free / 1048576
+            except OSError as e:
+                return fail(f"Test folder not usable: {e}")
+            if free_mb < size * 1.25:
+                return fail(f"Not enough free space in {tdir} ({free_mb:.0f} MB free, need {size * 1.25:.0f} MB)")
+            tmpfile = tdir / f"momo_fio_{os.getpid()}_{int(time.time())}.bin"
+            cleanup.append(tmpfile)
+            cmd = fill(cmd, tmpfile=shlex.quote(str(tmpfile)), size=size)
 
-        stop_flag = {"stop": False}
+        cmd = fill(cmd, ping_host=SETTINGS["ping_host"], mtr_host=SETTINGS["mtr_host"])
+        if "{iperf_cmd}" in cmd:
+            cmd = fill(cmd, iperf_cmd=build_iperf_cmd())
+        cmd = build_command(cmd)
+
+        warn = []
+        if test_name in ROOT_RECOMMENDED and os.geteuid() != 0:
+            warn.append("WARNING: This test usually needs root. Run Momo with: sudo momo")
+        if "sudo -n" in cmd:
+            warn.append("WARNING: This command needs root (sudo without password prompt). Run: sudo momo")
+
+        title = f"Running: {display} (Q/S to Stop)" + (f"   [{progress}]" if progress else "")
         lines = []
-        pad_height = 10000 # رفعنا السعة لـ 10 آلاف سطر للاختبارات الطويلة
-        pad = curses.newpad(pad_height, max_x)
-        idx_line, offset = 0, 0
-        
-        self.stdscr.nodelay(True) # وضع عدم الانتظار
+        try:
+            runner = CommandRunner(cmd)
+        except Exception as e:
+            for f in cleanup:
+                f.unlink(missing_ok=True)
+            return fail(f"Could not start command: {e}", "FAIL")
 
-        # المحرك الجديد (Generator)
-        command_generator = run_command_stream(cmd, stop_flag)
+        stopped, done, follow, offset = False, False, True, 0
+        start = time.time()
+        self.stdscr.timeout(100)
+        try:
+            while True:
+                try:
+                    while True:
+                        item = runner.queue.get_nowait()
+                        if item is None:
+                            done = True
+                            break
+                        lines.append(clean_output_line(item))
+                except queue.Empty:
+                    pass
+                shown = warn + lines
+                max_y, _ = self.stdscr.getmaxyx()
+                view_h = max(1, max_y - 5)
+                max_off = max(0, len(shown) - view_h)
+                if follow:
+                    offset = max_off
+                offset = min(max(0, offset), max_off)
+                el = int(time.time() - start)
+                status = (f"Elapsed: {el // 3600:02d}:{el % 3600 // 60:02d}:{el % 60:02d}   Lines: {len(lines)}"
+                          + ("" if follow else "   [paused scroll - End to follow]"))
+                draw_lines(self.stdscr, title, shown, offset, status,
+                           "↑↓/PgUp/PgDn: scroll | End: follow | Q/S: stop")
+                if done:
+                    break
+                c = self.stdscr.getch()
+                if c in (ord('q'), ord('Q'), ord('s'), ord('S')):
+                    stopped = True
+                    break
+                elif c == curses.KEY_UP:
+                    follow, offset = False, offset - 1
+                elif c == curses.KEY_DOWN:
+                    offset += 1
+                    follow = offset >= max_off
+                elif c == curses.KEY_PPAGE:
+                    follow, offset = False, offset - view_h
+                elif c == curses.KEY_NPAGE:
+                    offset += view_h
+                    follow = offset >= max_off
+                elif c == curses.KEY_HOME:
+                    follow, offset = False, 0
+                elif c == curses.KEY_END:
+                    follow = True
+        finally:
+            runner.stop()
+            self.stdscr.timeout(-1)
+            for f in cleanup:  # temp test files are ALWAYS removed, even after Stop / Ctrl+C
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-        import re
-        # نمط Regex لتنظيف رموز ANSI Escape التي تسبب الانهيار
-        ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+        runner.thread.join(timeout=1)
+        try:
+            while True:
+                item = runner.queue.get_nowait()
+                if item is not None:
+                    lines.append(clean_output_line(item))
+        except queue.Empty:
+            pass
 
-        while not stop_flag["stop"]:
+        rc = runner.returncode()
+        if stopped:
+            self.last_stopped = True
+        status, summary, metrics = evaluate(display, lines, rc, stopped)
+        out_lines = warn + lines
+        if stopped:
+            out_lines += ["", "--- Test Terminated by User ---"]
+        prev = find_previous_log(display) if metrics else None
+        changes = []
+        if prev:
+            ch, _worse = compare_metrics(prev["metrics"], metrics)
+            changes = [c for c in ch if "[same]" not in c]
+        logpath = write_log_stream(display, out_lines, rc, (status, summary, metrics), cmd)
+        self.last_status[test_name] = status
+
+        res = result(status, summary, metrics, changes, rc)
+        if use_default_settings:
+            return res
+        head = [(f"[{status}] {summary}", STATUS_ATTR.get(status, 0))]
+        if changes:
+            head.append((f"Compared with previous run ({prev['date']}):", curses.A_BOLD))
+            head += [("  " + c, STATUS_ATTR["FAIL"] if "[WORSE]" in c else STATUS_ATTR["OK"] if "[BETTER]" in c else 0)
+                     for c in changes]
+        head.append("")
+        view_text(self.stdscr, f"Finished: {display} (exit {rc}) | Log: {logpath}", head + out_lines)
+        return None
+
+    def build_plan(self, names=None):
+        """List of (test index, target) for batch runs. SMART tests run on every detected disk."""
+        plan = []
+        for i, (name, _cmd, _tool) in enumerate(TESTS):
+            if names is not None and name not in names:
+                continue
+            if name in SMART_TESTS and check_tool_available(_tool):
+                devs = get_nvme_devices() if name in NVME_TESTS else get_disks()
+                if devs:
+                    plan += [(i, d) for d in devs]
+                    continue
+            plan.append((i, None))
+        return plan
+
+    def run_batch(self, plan, title):
+        started = datetime.now()
+        t0 = time.time()
+        results = []
+        for n, (i, target) in enumerate(plan, 1):
+            name = TESTS[i][0]
             try:
-                line = next(command_generator)
-                # 1. تنظيف السطر من الرموز غير القابلة للطباعة ومن رموز ANSI
-                clean_line = ansi_escape.sub('', line)
-                clean_line = "".join(ch for ch in clean_line if ch.isprintable())
-                
-                lines.append(clean_line)
+                res = self.run_test(i, use_default_settings=True, progress=f"{n}/{len(plan)}", target=target)
+                if res:
+                    results.append(res)
+            except Exception as e:
+                results.append({"test": name, "status": "FAIL", "summary": f"Internal error: {e}",
+                                "metrics": {}, "changes": [], "rc": None})
+                continue
+            if self.last_stopped and n < len(plan):
+                if not confirm(self.stdscr, "Test stopped. Continue with the remaining tests?"):
+                    break
+        txt, htm, rep_lines = save_report(results, title, started, time.time() - t0)
+        view = []
+        for l in rep_lines:
+            m = re.match(r'^\[(OK|WARN|FAIL|INFO|SKIP)\s*\]', l)
+            if m:
+                view.append((l, STATUS_ATTR.get(m.group(1), 0)))
+            elif l.startswith("OVERALL"):
+                st = {"HEALTHY": "OK", "ATTENTION NEEDED": "WARN", "PROBLEMS FOUND": "FAIL"}.get(
+                    l.split(": ", 1)[-1], "INFO")
+                view.append((l, STATUS_ATTR.get(st, 0)))
+            else:
+                view.append(l)
+        if txt:
+            view += ["", f"Report saved: {txt}", f"HTML report:  {htm}"]
+        view_text(self.stdscr, f"{title} - Summary", view)
 
-                # 2. إضافة السطر للـ Pad مع حماية من الأخطاء الرسومية
-                if idx_line < pad_height - 1:
-                    try:
-                        # قص السطر ليكون أقل من عرض الشاشة بـ 2 بكسل للهامش
-                        pad.addstr(idx_line, 0, clean_line[:max_x-4])
-                        idx_line += 1
-                    except curses.error:
-                        pass # تجاهل السطر إذا فشل رسمه بدلاً من الانهيار
-
-                # تمرير تلقائي
-                if idx_line > (max_y - 6):
-                    offset = idx_line - (max_y - 6)
-
-            except StopIteration:
-                break
-
-            # فحص الكيبورد (استجابة فورية)
-            c = self.stdscr.getch()
-            if c in (ord('q'), ord('Q'), ord('s'), ord('S')):
-                stop_flag["stop"] = True
-                break
-            elif c == curses.KEY_UP: offset = max(0, offset - 1)
-            elif c == curses.KEY_DOWN: offset = min(idx_line - (max_y - 6), offset + 1)
-
-            # تحديث الشاشة
-            try:
-                pad.refresh(offset, 0, 3, 2, max_y-4, max_x-2)
-            except curses.error:
-                pass
-            
-            import time
-            time.sleep(0.005) # سرعة استجابة أعلى مع استهلاك معالج أقل
-
-        self.stdscr.nodelay(False)
-        logpath = write_log_stream(test_name, lines)
-        
-        if use_default_settings: return f"Done: {test_name}"
-        else: show_message(self.stdscr, f"Finished!\nLog saved to: {logpath}") 
+    def run_quick(self):
+        show_message(self.stdscr, "Quick Health Check\nSystem, memory, disks (SMART on every disk), temperatures,\n"
+                                  "battery, kernel errors, failed services and network.\nTakes about a minute.")
+        self.run_batch(self.build_plan(QUICK_TESTS), "Quick Health Check")
 
     def run_all(self):
-        """Runs all tests using default/configured settings and durations, non-interactively."""
-        summary_message = "Running All Tests...\nStress tests will use configured durations.\nDisk tests will automatically target the first detected disk/NVMe."
-        show_message(self.stdscr, summary_message)
-        
-        all_logs = []
-        
-        for i in range(len(TESTS)):
-            test_name = TESTS[i][0]
-            try:
-                # Clear and display progress message before running each test
-                self.stdscr.clear()
-                self.stdscr.border(0)
-                self.stdscr.addstr(2, 2, f"Running All: Executing {test_name}...", curses.A_BOLD)
-                self.stdscr.addstr(4, 2, f"Progress: {i+1} of {len(TESTS)} tests.", curses.A_NORMAL)
-                self.stdscr.refresh()
-                
-                result = self.run_test(i, use_default_settings=True)
-                if isinstance(result, str):
-                    all_logs.append(result)
-            except Exception as e:
-                error_msg = f"Critical Error during Run All on test {test_name}: {e}"
-                all_logs.append(error_msg)
-                continue  
+        show_message(self.stdscr,
+                     "Running All Tests (Full Diagnosis)...\nStress tests use configured durations.\n"
+                     "SMART runs on every disk; other disk tests use the first disk.\n"
+                     "Q/S stops the current test, then you can abort the run.\n"
+                     "(The Endurance test lasts as configured - default 1 hour.)")
+        self.run_batch(self.build_plan(None), "Full Diagnosis")
 
-        final_summary = "All tests completed.\n\nSummary:\n" + "\n".join(all_logs) + f"\n\nFull logs saved in: {LOG_DIR}"
-        show_message(self.stdscr, final_summary)
 
-# --------------------------- Entry Point ---------------------------\
+# --------------------------- Entry Point ---------------------------
 def main(stdscr):
     if platform.system() != "Linux":
         show_message(stdscr, "Momo runs only on Linux. Exiting.")
         return
     try:
         show_welcome(stdscr)
-        app = MomoApp(stdscr)
-        app.run_menu()
+        MomoApp(stdscr).run_menu()
+    except KeyboardInterrupt:
+        return
     except Exception as e:
-        stdscr.clear()
-        stdscr.addstr(1, 1, "FATAL ERROR OCCURRED (Momo is crashing):")
-        stdscr.addstr(2, 1, str(e))
-        stdscr.addstr(4, 1, "Press any key to exit.")
+        stdscr.erase()
+        safe_addstr(stdscr, 1, 1, "FATAL ERROR OCCURRED (Momo is crashing):")
+        safe_addstr(stdscr, 2, 1, str(e))
+        safe_addstr(stdscr, 4, 1, "Press any key to exit.")
         stdscr.refresh()
         stdscr.getch()
 
+
 if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
     try:
         curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
     except curses.error as e:
-        print(f"A curses error occurred. Ensure your terminal window is large enough and try running the program in a standard terminal. Error: {e}")
+        print(f"A curses error occurred. Ensure your terminal window is large enough "
+              f"and try running the program in a standard terminal. Error: {e}")
     except Exception as e:
         print(f"An unexpected error occurred: {e}")

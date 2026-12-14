@@ -1,168 +1,91 @@
-# 🧠 Momo - Helwan Linux Diagnostics Tool (TUI Stable Version)
+# 🧠 Momo - Helwan Linux Smart Diagnostics Tool
 
-**Author:** Saeed Badrelden
-**License:** GPL-3.0
-**Platform:** Linux (Arch / Helwan Linux recommended)
-**Version:** Stable (Curses TUI Edition)
+**Author:** Saeed Badrelden · **License:** GPL-3.0 · **Platform:** Linux (Arch / Helwan Linux) · **Version:** 1.2.0
 
----
-
-## 🩺 Overview
-
-**Momo** is a **powerful text-based diagnostic utility** designed for **Helwan Linux**, built on top of `curses` to provide an **interactive TUI (Terminal User Interface)** for system diagnostics and stress testing.
-It offers a stable, safe, and user-friendly experience — far superior to the basic CLI version.
-
-This version introduces:
-
-* Interactive scrolling output
-* Safe test termination (without breaking the UI)
-* Automatic log saving
-* Disk selection for SMART and performance tests
-* Dynamic tool availability detection
-
----
-
-## ⚙️ Features
-
-* ✅ Interactive **TUI menu** built with `curses`
-* ✅ Real-time **streaming output**
-* ✅ **Scroll with ↑↓** during long test outputs
-* ✅ **Stop tests anytime** (press `S` or `Q`)
-* ✅ **Run all tests** automatically in sequence
-* ✅ **Automatic log saving** under `~/.momo/logs/`
-* ✅ Detection for missing tools with `[MISSING]` label
-* ✅ Disk selection support for `/dev/sdX` and `/dev/nvmeX`
-
----
-
-## 🧩 Test Categories
-
-| Category              | Description                   | Required Tool |
-| --------------------- | ----------------------------- | ------------- |
-| RAM Usage             | Display memory summary        | `free`        |
-| RAM Details           | Show `/proc/meminfo`          | `cat`         |
-| RAM Stress Test (30s) | Simulate RAM load             | `stress-ng`   |
-| Memtester 512M        | Test memory reliability       | `memtester`   |
-| Memory Speed          | Benchmark memory speed        | `sysbench`    |
-| Swap Usage            | Display swap partitions       | `swapon`      |
-| CPU Info              | Show CPU architecture details | `lscpu`       |
-| CPU Stress Test (20s) | Stress CPU cores              | `stress-ng`   |
-| Smart Status          | Disk health via SMART         | `smartctl`    |
-| Disk Speed            | Read/Write speed test         | `hdparm`      |
-| Disk Usage            | Display mounted partitions    | `df`          |
-| Sensors               | Read thermal and voltage data | `sensors`     |
-| Ping Test             | Network connectivity          | `ping`        |
-
----
-
-## 🖥️ Usage
-
-### Run Momo
+Momo is a text-based (curses TUI) diagnostic tool. Every test ends with a **verdict - OK / WARN / FAIL -
+and a plain-language summary**, so you don't have to read raw tool output to know if your machine is healthy.
 
 ```bash
-python3 momo.py
+sudo momo        # recommended: SMART, NVMe, memtester, hdparm and kernel log need root
 ```
 
-> 💡 Momo must be run **inside a Linux terminal (not GUI IDEs)**.
-> If you see a curses error, try a larger terminal window or run from `tty`.
+## ✨ What's new in 1.2.0
 
----
+* **Verdict engine** - SMART attributes (bad/pending sectors, temperature, CRC errors), NVMe wear/spare/media
+  errors, temperatures, memory errors, packet loss, latency, disk fullness, battery wear, kernel hardware errors.
+* **Quick Health Check (`F`, ~1 minute)** and **Full Diagnosis (`A`)** - both finish with a **report**
+  (TXT + HTML) containing an overall verdict and recommendations, saved in `~/.momo/reports/`.
+* **Log browser (`L`)** - view and delete logs, mark any two runs of the same test and **compare** them
+  (metrics marked BETTER / WORSE, plus an output diff). Each new run is also automatically compared with the
+  previous run of the same test.
+* **Settings (`S`)** - ping / mtr targets, **iperf3 server list with automatic fallback**, folder and size for
+  the safe disk tests. Values are validated and saved in `~/.momo/config.json`.
+* **Safe disk tests** - *Disk Write Speed* and *Disk Random R/W* use a temporary **file** (always deleted, even if you stop
+  the test). Raw disks are only ever **read**.
+* **SMART on every disk** in batch mode (not only the first one).
+* New tests: System Overview, Battery Health, Kernel Errors (dmesg), Failed Services (systemd), Top Processes,
+  Disk Speed (hdparm).
+* Stability: Q/S really kills the test (whole process group), UI never freezes, results stay on screen and are scrollable,
+  no sudo password prompt inside the TUI, Ctrl+C is safe.
 
-### Navigation
+## 🧩 Tests and how they are judged
 
-| Key            | Action                     |
-| -------------- | -------------------------- |
-| ↑ / ↓          | Move between tests         |
-| **Enter**      | Run selected test          |
-| **A**          | Run all tests sequentially |
-| **S** or **Q** | Stop running test          |
-| **Q**          | Quit the main menu         |
+| Test | Tool | WARN / FAIL when |
+| --- | --- | --- |
+| System Overview, RAM Details, CPU Info, Swap, Top Processes | uname, cat, lscpu, swapon, ps | information only |
+| RAM Usage | free | < 10 % available (WARN), swap > 80 % used (WARN) |
+| RAM Stress / Endurance, CPU Stress | stress-ng | non-zero exit (FAIL) |
+| Memtester 512M (x5) | memtester | any `FAILURE` line (FAIL) |
+| Memory Speed | sysbench | < 1000 MiB/s (WARN) |
+| Smart Status | smartctl | health ≠ PASSED, `FAILING_NOW` (FAIL); reallocated/pending/uncorrectable sectors (WARN, FAIL at 100 / 10); CRC errors; temp ≥ 55 / 65 °C |
+| NVMe Smart Info | nvme | critical warning, media errors, spare < threshold, ≥ 90 % life used (FAIL); ≥ 80 % used, ≥ 70 °C (WARN) |
+| Disk IOPS (Fio) | fio | read-only random read on the raw disk; < 50 IOPS (WARN), I/O errors (FAIL) |
+| Disk Speed (hdparm) | hdparm | buffered read < 30 MB/s (WARN) |
+| Disk Write Speed / Random R/W (Safe File) | fio | temporary file in the folder set in Settings |
+| Disk Usage | df | fullest filesystem ≥ 90 % (WARN) / 95 % (FAIL) |
+| Sensors | sensors | ≥ 80 °C (WARN) / 90 °C (FAIL) |
+| Battery Health | /sys/class/power_supply | < 70 % of design capacity (WARN) / < 50 % (FAIL) |
+| Kernel Errors | dmesg / journalctl | any error (WARN); disk/RAM/filesystem/MCE errors (FAIL) |
+| Failed Services | systemctl | any failed unit (WARN) |
+| Network Ping | ping | packet loss (WARN), 100 % loss / DNS failure (FAIL), avg > 150 ms (WARN) |
+| Network Bandwidth | iperf3 | no server reachable (FAIL) - change servers in Settings |
+| Network Path Quality | mtr | last-hop loss > 0 (WARN), ≥ 20 % (FAIL) |
 
----
+## ⌨️ Keys
 
-### Logs
+| Key | Action |
+| --- | --- |
+| ↑ ↓ / Home / End | Move |
+| Enter | Run selected item |
+| **F** | Quick Health Check |
+| **A** | Run all tests (full diagnosis) |
+| **L** | Log browser: Enter view · **C** mark two logs to compare · D delete · X clear marks |
+| **S** | Settings |
+| **Q / S** (while a test runs) | Stop the test |
+| ↑ ↓ PgUp PgDn End (while running / viewing) | Scroll / follow output |
+| Q | Quit |
 
-Each test automatically generates a log file in:
+## 📁 Files
 
 ```
-~/.momo/logs/
+~/.momo/logs/       one log per test run (output + verdict + metrics)
+~/.momo/reports/    report_<date>.txt / .html from batch runs
+~/.momo/config.json durations + settings
+~/.momo/tmp/        temporary file for safe disk tests (auto-deleted)
 ```
-
-File names include timestamps, e.g.:
-
-```
-Memory_Speed_2025-11-12_15-34-21.log
-```
-
----
-
-## 🧠 Design Philosophy
-
-Momo’s design reflects the **Helwan Linux vision**:
-
-> *“Diagnostics should be accessible, informative, and beautiful — even in the terminal.”*
-
-Every feature is built with:
-
-* Simplicity in mind
-* Zero data loss
-* Full control for the user
-* Stability over speed
-
----
+(When running with `sudo`, `~` is `/root`.)
 
 ## 🧩 Dependencies
 
-Before running Momo, make sure these tools are installed:
-
 ```bash
-sudo pacman -S stress-ng memtester sysbench smartmontools hdparm lm_sensors
+sudo pacman -S stress-ng memtester sysbench smartmontools hdparm lm_sensors fio iperf3 mtr nvme-cli
 ```
+Missing tools are shown as `[MISSING]` and are skipped in batch runs.
 
----
+## 🔒 Safety notes
 
-## 🐞 Error Handling
-
-* If a required tool is missing → shown as `[MISSING]` in the menu.
-* Graceful recovery from `curses` and `subprocess` errors.
-* Tests that are stopped manually will display:
-
-  ```
-  --- Test Terminated by User ---
-  ```
-
----
-
-## 📁 Directory Structure
-
-```
-momo/
- ├── momo.py                # Main program
- ├── README.md              # You are here
- ├── ~/.momo/logs/          # Auto-generated logs
-```
-
----
-
-## 🚀 Future Plans
-
-* Progress bar and elapsed time display
-* View logs directly from TUI
-* Multi-language (i18n) support
-* Integration with Helwan Linux System Center
-
----
-
-## 🪥 Credits
-
-**Developed by:** Saeed Badrelden
-
-**Project:** Helwan Linux
-
-**Website:** [Helwan Linux Official Site](https://helwan-linux.github.io/helwanlinux/index.html)
-
-
+* Raw disks are never written to. The only write tests use a temporary file and need free space (checked first).
+* Stress, endurance and memtester tests load the machine heavily - make sure cooling is fine and save your work.
+* The default iperf3 servers are public and may change or disappear; set your own (e.g. a server on your LAN) in Settings.
 
 > © 2025 Helwan Linux. Proudly made in Egypt 🇪🇬
-
----
